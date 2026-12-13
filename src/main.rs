@@ -1,5 +1,6 @@
 mod config;
 mod git;
+mod gui;
 mod orchestrator;
 mod providers;
 mod quota;
@@ -48,6 +49,10 @@ struct Cli {
     #[arg(long, global = true)]
     tier: Option<String>,
 
+    /// Launch the terminal UI instead of the native GPUI desktop window
+    #[arg(long, global = true)]
+    tui: bool,
+
     #[command(subcommand)]
     command: Option<Commands>,
 }
@@ -89,23 +94,23 @@ enum Commands {
     Sessions,
 }
 
-#[tokio::main]
-async fn main() -> Result<()> {
+fn main() -> Result<()> {
     let cli = Cli::parse();
     let workspace = cli
         .workspace
         .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
+    let rt = Arc::new(tokio::runtime::Runtime::new()?);
 
     match cli.command {
-        Some(Commands::Init) => cmd_init(&workspace).await,
+        Some(Commands::Init) => rt.block_on(cmd_init(&workspace)),
         Some(Commands::Setup) => {
             let (cfg, _) = Config::load(&workspace)?;
             let infos = inspect_providers(&cfg);
             print!("{}", format_setup_guide(&infos));
             Ok(())
         }
-        Some(Commands::Limits) => cmd_limits(&workspace, cli.tier).await,
-        Some(Commands::Sessions) => cmd_sessions().await,
+        Some(Commands::Limits) => rt.block_on(cmd_limits(&workspace, cli.tier)),
+        Some(Commands::Sessions) => rt.block_on(cmd_sessions()),
         Some(Commands::Run {
             prompt,
             use_target,
@@ -115,7 +120,7 @@ async fn main() -> Result<()> {
             continue_last,
         }) => {
             let effective_resume = resume.or_else(|| continue_last.then(|| "last".to_string()));
-            cmd_run(
+            rt.block_on(cmd_run(
                 &workspace,
                 prompt,
                 use_target,
@@ -125,8 +130,7 @@ async fn main() -> Result<()> {
                 cli.single,
                 cli.tier,
                 effective_resume,
-            )
-            .await
+            ))
         }
         Some(Commands::Resume { query }) => {
             let (mut cfg, existed) = Config::load(&workspace)?;
@@ -141,16 +145,14 @@ async fn main() -> Result<()> {
             let db = Storage::open(&Config::default_db_path()?)?;
             let registry = Arc::new(ProviderRegistry::from_config(&cfg));
             let quota = Arc::new(QuotaManager::new(cfg.clone(), db.clone(), registry.clone()));
-            tui::run_tui(
-                workspace,
-                cfg,
-                !existed,
-                Some(query.unwrap_or_else(|| "last".to_string())),
-                db,
-                registry,
-                quota,
-            )
-            .await
+            let resume_q = Some(query.unwrap_or_else(|| "last".to_string()));
+            if cli.tui {
+                rt.block_on(tui::run_tui(
+                    workspace, cfg, !existed, resume_q, db, registry, quota,
+                ))
+            } else {
+                gui::run_gui(rt, workspace, cfg, resume_q, db, registry, quota)
+            }
         }
         None => {
             let (mut cfg, existed) = Config::load(&workspace)?;
@@ -165,7 +167,13 @@ async fn main() -> Result<()> {
             let db = Storage::open(&Config::default_db_path()?)?;
             let registry = Arc::new(ProviderRegistry::from_config(&cfg));
             let quota = Arc::new(QuotaManager::new(cfg.clone(), db.clone(), registry.clone()));
-            tui::run_tui(workspace, cfg, !existed, None, db, registry, quota).await
+            if cli.tui {
+                rt.block_on(tui::run_tui(
+                    workspace, cfg, !existed, None, db, registry, quota,
+                ))
+            } else {
+                gui::run_gui(rt, workspace, cfg, None, db, registry, quota)
+            }
         }
     }
 }

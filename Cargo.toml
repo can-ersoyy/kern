@@ -11,6 +11,8 @@ chrono = { version = "0.4", features = ["serde"] }
 clap = { version = "4.5", features = ["derive"] }
 crossterm = "0.28"
 directories = "6.0"
+gpui = { package = "gpui-ce", version = "0.3.0", default-features = false, features = ["wayland", "font-kit", "image-default-formats"] }
+gpui_platform = { package = "gpui_ce_platform", version = "0.3.0", default-features = false, features = ["wayland"] }
 ratatui = "0.29"
 rusqlite = { version = "0.32", features = ["bundled"] }
 serde = { version = "1.0", features = ["derive"] }
