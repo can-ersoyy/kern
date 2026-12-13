@@ -827,7 +827,8 @@ pub fn build_usage_guide(config: &Config, setup_infos: &[ProviderSetupInfo]) -> 
            • F3 / /mouse   Toggle Mouse Clicks vs Free Text Selection (or hold Shift+drag)\n\
            • Shift+Tab     Cycle permissions (PLAN read-only -> CODE auto-edit -> YOLO full-auto)\n\
            • Shift+Enter   New line (also Alt+Enter, Ctrl+J, or end the line with \\)\n\
-           • /copy         Copy latest reply to clipboard  |  /setup  CLI install guide\n\
+           • /copy         Copy latest reply to clipboard  |  /compact  Summarize session history\n\
+           • /setup        CLI install guide               |  /config   Edit config.toml live\n\
            • Drag borders  Resize Left/Center/Right panes with the mouse"
     )
 }

@@ -67,6 +67,14 @@ pub struct CooldownRecord {
     pub cooldown_until: DateTime<Utc>,
 }
 
+#[derive(Debug, Clone)]
+pub struct CompactionRecord {
+    #[allow(dead_code)]
+    pub session_id: String,
+    pub up_to_turn_id: i64,
+    pub summary: String,
+}
+
 #[derive(Clone)]
 pub struct Storage {
     conn: Arc<Mutex<Connection>>,
@@ -158,6 +166,14 @@ impl Storage {
                 provider TEXT PRIMARY KEY,
                 reason TEXT NOT NULL,
                 cooldown_until TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS session_compactions (
+                session_id TEXT PRIMARY KEY,
+                up_to_turn_id INTEGER NOT NULL,
+                summary TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                FOREIGN KEY (session_id) REFERENCES sessions(id) ON DELETE CASCADE
             );
             "#,
         )?;
@@ -516,6 +532,52 @@ impl Storage {
             }
         }
         Ok(None)
+    }
+
+    pub fn clear_all_native_sessions(&self, kern_session_id: &str) -> Result<()> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        conn.execute(
+            "DELETE FROM provider_sessions WHERE kern_session_id = ?1",
+            params![kern_session_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn save_compaction(
+        &self,
+        session_id: &str,
+        up_to_turn_id: i64,
+        summary: &str,
+    ) -> Result<()> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        conn.execute(
+            "INSERT INTO session_compactions (session_id, up_to_turn_id, summary, updated_at)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(session_id)
+             DO UPDATE SET up_to_turn_id = excluded.up_to_turn_id,
+                           summary = excluded.summary,
+                           updated_at = excluded.updated_at",
+            params![session_id, up_to_turn_id, summary, Utc::now().to_rfc3339()],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_compaction(&self, session_id: &str) -> Result<Option<CompactionRecord>> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let res = conn
+            .query_row(
+                "SELECT session_id, up_to_turn_id, summary FROM session_compactions WHERE session_id = ?1",
+                params![session_id],
+                |row| {
+                    Ok(CompactionRecord {
+                        session_id: row.get(0)?,
+                        up_to_turn_id: row.get(1)?,
+                        summary: row.get(2)?,
+                    })
+                },
+            )
+            .optional()?;
+        Ok(res)
     }
 
     #[allow(dead_code)]

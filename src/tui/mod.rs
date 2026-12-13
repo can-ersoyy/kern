@@ -55,6 +55,12 @@ enum BgMsg {
         run_id: u64,
         request: ToolPermissionRequest,
     },
+    Compacted {
+        run_id: u64,
+        summary: String,
+        turn_count: usize,
+        via: String,
+    },
 }
 
 pub async fn run_tui(
@@ -485,6 +491,26 @@ fn handle_bg_msg(
         BgMsg::DiscoveredModels(models) => {
             app.setup_wizard.refresh_router_candidates(&models);
             app.discovered_models = models;
+        }
+        BgMsg::Compacted {
+            run_id,
+            summary,
+            turn_count,
+            via,
+        } => {
+            if run_id != app.current_run_id {
+                return;
+            }
+            app.busy = false;
+            app.busy_started_at = None;
+            app.active_abort = None;
+            app.status_message = format!("Compacted {turn_count} turns ({via})");
+            app.entries.push(ChatEntry {
+                kind: ChatEntryKind::System,
+                text: format!(
+                    "[compacted {turn_count} turn(s) via {via}]\n{summary}"
+                ),
+            });
         }
         BgMsg::PermissionRequest { run_id, request } => {
             if run_id != app.current_run_id {
@@ -1954,6 +1980,9 @@ fn handle_slash_command(
         "/config" | "/options" | "/settings" => {
             app.config_editor = ConfigEditorState::open_from_config(&app.config);
         }
+        "/compact" => {
+            spawn_compact_session(app, storage, registry, quota, bg_tx);
+        }
         "/tier" => match parts.get(1).copied() {
             Some("off") => set_tier(app, None),
             Some(name) if app.config.model_tiers.contains_key(name) => {
@@ -2251,6 +2280,114 @@ fn handle_slash_command(
             });
         }
     }
+}
+
+fn spawn_compact_session(
+    app: &mut AppState,
+    storage: &Storage,
+    registry: &Arc<ProviderRegistry>,
+    quota: &Arc<QuotaManager>,
+    bg_tx: &mpsc::UnboundedSender<BgMsg>,
+) {
+    let turns = storage
+        .list_turns(&app.active_session_id)
+        .unwrap_or_default();
+    if turns.len() < 2 {
+        app.entries.push(ChatEntry {
+            kind: ChatEntryKind::System,
+            text: "Not enough conversation history to compact yet.".to_string(),
+        });
+        return;
+    }
+
+    let existing = storage
+        .get_compaction(&app.active_session_id)
+        .ok()
+        .flatten();
+    let uncompacted: Vec<_> = match &existing {
+        Some(c) => turns
+            .iter()
+            .filter(|t| t.id > c.up_to_turn_id)
+            .cloned()
+            .collect(),
+        None => turns.clone(),
+    };
+    if uncompacted.is_empty() {
+        app.entries.push(ChatEntry {
+            kind: ChatEntryKind::System,
+            text: "Session is already compacted up to the latest turn.".to_string(),
+        });
+        return;
+    }
+
+    let up_to_turn_id = uncompacted.last().map(|t| t.id).unwrap_or(0);
+    let turn_count = uncompacted.len();
+    let compact_prompt = crate::orchestrator::context::build_compaction_prompt(
+        existing.as_ref().map(|c| c.summary.as_str()),
+        &uncompacted,
+    );
+    let fallback_summary = crate::orchestrator::context::fallback_extractive_summary(&uncompacted);
+
+    app.current_run_id = app.current_run_id.wrapping_add(1);
+    let run_id = app.current_run_id;
+    app.busy = true;
+    app.busy_started_at = Some(Instant::now());
+    app.status_message = format!("Compacting {turn_count} turn(s)...");
+
+    let cfg = app.config.clone();
+    let reg = registry.clone();
+    let qm = quota.clone();
+    let st = storage.clone();
+    let sid = app.active_session_id.clone();
+    let ws = app.workspace.clone();
+    let quotas_cached = app.quotas.clone();
+    let tx = bg_tx.clone();
+
+    let handle = tokio::spawn(async move {
+        let quotas = if quotas_cached.is_empty() {
+            qm.snapshot().await
+        } else {
+            quotas_cached
+        };
+        let target = crate::orchestrator::router::select_balanced_target(
+            &cfg,
+            &quotas,
+            EffortLevel::Low,
+        );
+        let (summary, via) = if let Some(adapter) = reg.get(&target.provider) {
+            let (stx, _srx) = mpsc::unbounded_channel();
+            let req = crate::providers::ProviderRequest {
+                prompt: compact_prompt,
+                model: target.model.clone(),
+                effort: EffortLevel::Low,
+                permission_mode: PermissionMode::Ask,
+                workspace: ws,
+                native_session_id: None,
+                allowed_tools: Vec::new(),
+                sandbox: false,
+                permission_tx: None,
+            };
+            match adapter.run_turn("compact", req, stx).await {
+                Ok(out) if out.error_message.is_none() && !out.final_text.trim().is_empty() => {
+                    let _ = st.record_usage(&target.provider, &target.model, Some(&sid), &out.usage);
+                    (out.final_text.trim().to_string(), target.display_id())
+                }
+                _ => (fallback_summary, "local extractive fallback".to_string()),
+            }
+        } else {
+            (fallback_summary, "local extractive fallback".to_string())
+        };
+
+        let _ = st.save_compaction(&sid, up_to_turn_id, &summary);
+        let _ = st.clear_all_native_sessions(&sid);
+        let _ = tx.send(BgMsg::Compacted {
+            run_id,
+            summary,
+            turn_count,
+            via,
+        });
+    });
+    app.active_abort = Some(handle.abort_handle());
 }
 
 fn submit_prompt(

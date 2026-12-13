@@ -71,7 +71,20 @@ pub fn prepare_handoff_prompt(
         _ => &turns[..],
     };
 
-    if history.is_empty() {
+    let compaction = storage.get_compaction(kern_session_id).ok().flatten();
+    let (compacted_summary, remaining_turns): (Option<&str>, Vec<TurnRecord>) = match &compaction {
+        Some(c) => (
+            Some(c.summary.as_str()),
+            history
+                .iter()
+                .filter(|t| t.id > c.up_to_turn_id)
+                .cloned()
+                .collect(),
+        ),
+        None => (None, history.to_vec()),
+    };
+
+    if compacted_summary.is_none() && remaining_turns.is_empty() {
         return PreparedPrompt {
             prompt: user_prompt.to_string(),
             native_session_id: None,
@@ -79,7 +92,12 @@ pub fn prepare_handoff_prompt(
         };
     }
 
-    let context_block = build_handoff_preamble(history, changed_files, recent_turns_limit);
+    let context_block = build_handoff_preamble(
+        compacted_summary,
+        &remaining_turns,
+        changed_files,
+        recent_turns_limit,
+    );
     PreparedPrompt {
         prompt: format!("{context_block}\n\nCurrent user request:\n{user_prompt}"),
         native_session_id: None,
@@ -87,7 +105,49 @@ pub fn prepare_handoff_prompt(
     }
 }
 
+pub fn build_compaction_prompt(
+    existing_summary: Option<&str>,
+    turns: &[TurnRecord],
+) -> String {
+    let mut out = String::from(
+        "Summarize the following coding session into a concise, high-signal technical checkpoint.\n\
+         Preserve: (1) user goals & constraints, (2) key decisions & architecture, (3) files created/modified, \
+         (4) current state & open next steps.\n\
+         Keep it under 350 words using clear bullet points.\n",
+    );
+    if let Some(prev) = existing_summary {
+        out.push_str("\nPrevious checkpoint:\n");
+        out.push_str(prev);
+        out.push('\n');
+    }
+    out.push_str("\nTurns to compact:\n");
+    for t in turns {
+        let who = match (&t.role[..], t.provider.as_deref()) {
+            ("assistant", Some(p)) => format!("assistant/{p}"),
+            _ => t.role.clone(),
+        };
+        let snippet: String = t.content.chars().take(1200).collect();
+        out.push_str(&format!("- {who}: {snippet}\n"));
+    }
+    out
+}
+
+pub fn fallback_extractive_summary(turns: &[TurnRecord]) -> String {
+    let mut lines = Vec::new();
+    for t in turns.iter().rev().take(10).rev() {
+        let one_line: String = t
+            .content
+            .replace('\n', " ")
+            .chars()
+            .take(160)
+            .collect();
+        lines.push(format!("- {}: {one_line}", t.role));
+    }
+    lines.join("\n")
+}
+
 pub fn build_handoff_preamble(
+    compacted_summary: Option<&str>,
     turns: &[TurnRecord],
     changed_files: &[String],
     recent_turns_limit: usize,
@@ -98,11 +158,21 @@ pub fn build_handoff_preamble(
          Pick up seamlessly from the prior turns below without asking the user to repeat themselves.\n",
     );
 
+    if let Some(summary) = compacted_summary {
+        out.push_str("\nCompacted session checkpoint:\n");
+        out.push_str(summary.trim());
+        out.push('\n');
+    }
+
     if !changed_files.is_empty() {
         out.push_str("\nWorkspace modified files:\n");
         for f in changed_files.iter().take(25) {
             out.push_str(&format!("- {f}\n"));
         }
+    }
+
+    if turns.is_empty() {
+        return out;
     }
 
     let limit = recent_turns_limit.max(4);
@@ -229,5 +299,14 @@ mod tests {
         assert!(cross.prompt.contains("Auth uses JWT"));
         assert!(cross.prompt.contains("M src/auth.rs"));
         assert_eq!(cross.prompt.matches("Refactor auth").count(), 1);
+
+        // Compaction checkpoint replaces earlier turns while preserving newer ones
+        let turns = db.list_turns(&s.id).unwrap();
+        db.save_compaction(&s.id, turns[1].id, "- Auth migrated to JWT")
+            .unwrap();
+        let after = prepare_handoff_prompt(&db, &s.id, "Add tests", &[], 6);
+        assert!(after.prompt.contains("Compacted session checkpoint:"));
+        assert!(after.prompt.contains("Auth migrated to JWT"));
+        assert!(!after.prompt.contains("Inspect auth"));
     }
 }
