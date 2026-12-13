@@ -228,8 +228,7 @@ impl ProviderAdapter for OpenCodeAdapter {
             PermissionMode::Ask => {
                 cmd.arg("--agent").arg("plan");
             }
-            PermissionMode::Code => {}
-            PermissionMode::Yolo => {
+            PermissionMode::Code | PermissionMode::Yolo => {
                 cmd.arg("--auto");
             }
         }

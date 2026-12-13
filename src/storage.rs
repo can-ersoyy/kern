@@ -298,13 +298,12 @@ impl Storage {
         Ok(())
     }
 
-    #[allow(dead_code)]
     pub fn get_native_session_id(
         &self,
         kern_session_id: &str,
         provider: &str,
     ) -> Result<Option<String>> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         let res = conn
             .query_row(
                 "SELECT native_session_id FROM provider_sessions WHERE kern_session_id = ?1 AND provider = ?2",
@@ -315,9 +314,17 @@ impl Storage {
         Ok(res)
     }
 
-    #[allow(dead_code)]
+    pub fn clear_native_session_id(&self, kern_session_id: &str, provider: &str) -> Result<()> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        conn.execute(
+            "DELETE FROM provider_sessions WHERE kern_session_id = ?1 AND provider = ?2",
+            params![kern_session_id, provider],
+        )?;
+        Ok(())
+    }
+
     pub fn last_assistant_provider(&self, session_id: &str) -> Result<Option<String>> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         let res = conn
             .query_row(
                 "SELECT provider FROM turns WHERE session_id = ?1 AND role = 'assistant' AND provider IS NOT NULL ORDER BY id DESC LIMIT 1",

@@ -8,13 +8,55 @@ pub struct PreparedPrompt {
     pub used_handoff: bool,
 }
 
-/// Builds unified kern-managed conversation context from kern's SQLite turn history
-/// so any provider (agy, claude, opencode, council, pipeline) seamlessly shares and
-/// resumes the exact same conversation without relying on per-provider native sessions.
+/// Prepares the prompt and session continuity strategy for `target_provider`:
+///
+/// 1. **Same-provider continuation**: If the previous assistant turn was handled by the
+///    same provider and we have a saved native session ID for `(kern_session_id, target_provider)`,
+///    resume that native session directly so the CLI keeps its full native context, tool outputs,
+///    and prompt cache with zero truncation.
+/// 2. **Cross-provider handoff / fallback**: Otherwise (first turn on this provider, switched
+///    provider, or after council/pipeline/decomposed turns), synthesize a rich unified context
+///    preamble from kern's SQLite turn history + current modified files.
 pub fn prepare_prompt_for_provider(
     storage: &Storage,
     kern_session_id: &str,
-    _target_provider: &str,
+    target_provider: &str,
+    user_prompt: &str,
+    changed_files: &[String],
+    recent_turns_limit: usize,
+) -> PreparedPrompt {
+    let last_provider = storage
+        .last_assistant_provider(kern_session_id)
+        .ok()
+        .flatten();
+    if last_provider.as_deref() == Some(target_provider) {
+        if let Ok(Some(native_sid)) =
+            storage.get_native_session_id(kern_session_id, target_provider)
+        {
+            if !native_sid.trim().is_empty() {
+                return PreparedPrompt {
+                    prompt: user_prompt.to_string(),
+                    native_session_id: Some(native_sid),
+                    used_handoff: false,
+                };
+            }
+        }
+    }
+
+    prepare_handoff_prompt(
+        storage,
+        kern_session_id,
+        user_prompt,
+        changed_files,
+        recent_turns_limit,
+    )
+}
+
+/// Builds a pure SQLite-backed handoff prompt (no native session resume).
+/// Used for cross-provider handoffs and as an automatic retry if a native session resume expires.
+pub fn prepare_handoff_prompt(
+    storage: &Storage,
+    kern_session_id: &str,
     user_prompt: &str,
     changed_files: &[String],
     recent_turns_limit: usize,
@@ -52,29 +94,35 @@ pub fn build_handoff_preamble(
 ) -> String {
     let mut out = String::from(
         "[kern unified session context]\n\
-         You are continuing a persistent conversation whose full history is managed by kern across multiple providers.\n",
+         You are continuing a persistent conversation managed by kern across multiple providers.\n\
+         Pick up seamlessly from the prior turns below without asking the user to repeat themselves.\n",
     );
 
     if !changed_files.is_empty() {
         out.push_str("\nWorkspace modified files:\n");
-        for f in changed_files.iter().take(20) {
+        for f in changed_files.iter().take(25) {
             out.push_str(&format!("- {f}\n"));
         }
     }
 
-    let limit = recent_turns_limit.max(2);
+    let limit = recent_turns_limit.max(4);
     let start = turns.len().saturating_sub(limit);
     if start > 0 {
         out.push_str(&format!(
             "\nEarlier conversation summary ({} earlier turn(s)):\n",
             start
         ));
-        for t in &turns[..start] {
+        let earlier_slice = if start > 24 {
+            &turns[start - 24..start]
+        } else {
+            &turns[..start]
+        };
+        for t in earlier_slice {
             let one_line: String = t
                 .content
                 .replace('\n', " ")
                 .chars()
-                .take(140)
+                .take(180)
                 .collect();
             let who = if t.role == "user" {
                 "user".to_string()
@@ -95,8 +143,8 @@ pub fn build_handoff_preamble(
             ("assistant", Some(p), None) => format!("assistant ({p})"),
             _ => t.role.clone(),
         };
-        let snippet: String = t.content.chars().take(1200).collect();
-        let ellipsis = if t.content.chars().count() > 1200 {
+        let snippet: String = t.content.chars().take(3000).collect();
+        let ellipsis = if t.content.chars().count() > 3000 {
             "..."
         } else {
             ""
@@ -114,7 +162,7 @@ mod tests {
     use crate::storage::UsageStats;
 
     #[test]
-    fn kern_owned_context_carries_history_across_any_provider_and_dedups_current_turn() {
+    fn same_provider_resumes_native_session_and_cross_provider_uses_handoff() {
         let db = Storage::open_in_memory().unwrap();
         let s = db.create_session("s", "/tmp", PermissionMode::Code).unwrap();
         db.append_turn(
@@ -139,6 +187,8 @@ mod tests {
             100,
         )
         .unwrap();
+        db.set_native_session_id(&s.id, "agy", "agy-conv-99")
+            .unwrap();
         // Simulate current user prompt already persisted to SQLite
         db.append_turn(
             &s.id,
@@ -152,7 +202,21 @@ mod tests {
         )
         .unwrap();
 
-        let prepared = prepare_prompt_for_provider(
+        // Same provider (agy -> agy) resumes native session directly with clean prompt
+        let same = prepare_prompt_for_provider(
+            &db,
+            &s.id,
+            "agy",
+            "Refactor auth",
+            &["M src/auth.rs".to_string()],
+            6,
+        );
+        assert!(!same.used_handoff);
+        assert_eq!(same.native_session_id.as_deref(), Some("agy-conv-99"));
+        assert_eq!(same.prompt, "Refactor auth");
+
+        // Cross-provider (agy -> claude) uses rich unified handoff and deduplicates current turn
+        let cross = prepare_prompt_for_provider(
             &db,
             &s.id,
             "claude",
@@ -160,10 +224,10 @@ mod tests {
             &["M src/auth.rs".to_string()],
             6,
         );
-        assert!(prepared.used_handoff);
-        assert!(prepared.native_session_id.is_none());
-        assert!(prepared.prompt.contains("Auth uses JWT"));
-        assert!(prepared.prompt.contains("M src/auth.rs"));
-        assert_eq!(prepared.prompt.matches("Refactor auth").count(), 1);
+        assert!(cross.used_handoff);
+        assert!(cross.native_session_id.is_none());
+        assert!(cross.prompt.contains("Auth uses JWT"));
+        assert!(cross.prompt.contains("M src/auth.rs"));
+        assert_eq!(cross.prompt.matches("Refactor auth").count(), 1);
     }
 }

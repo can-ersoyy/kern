@@ -213,12 +213,22 @@ impl ProviderAdapter for ClaudeAdapter {
             .arg("--effort")
             .arg(req.effort.cli_effort_arg());
 
-        let perm_mode = match req.permission_mode {
-            PermissionMode::Ask => "plan",
-            PermissionMode::Code => "acceptEdits",
-            PermissionMode::Yolo => "bypassPermissions",
-        };
-        cmd.arg("--permission-mode").arg(perm_mode);
+        match req.permission_mode {
+            PermissionMode::Ask => {
+                cmd.arg("--permission-mode").arg("plan");
+            }
+            PermissionMode::Code => {
+                cmd.arg("--permission-mode")
+                    .arg("acceptEdits")
+                    .arg("--permission-prompts")
+                    .arg("none");
+            }
+            PermissionMode::Yolo => {
+                cmd.arg("--permission-mode")
+                    .arg("bypassPermissions")
+                    .arg("--dangerously-skip-permissions");
+            }
+        }
 
         if let Some(ref sid) = req.native_session_id {
             cmd.arg("--resume").arg(sid);

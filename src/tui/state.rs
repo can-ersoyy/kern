@@ -12,6 +12,7 @@ use crate::orchestrator::router::RouteDecision;
 use crate::quota::ProviderQuotaStatus;
 use crate::setup::ProviderSetupInfo;
 use crate::storage::{SessionRecord, TurnRecord, UsageStats};
+use crate::tui::input::InputBuffer;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FocusPane {
@@ -59,10 +60,19 @@ pub struct ChatEntry {
     pub text: String,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConsentKind {
+    ModelSwitch,
+    Expensive,
+    ExpensiveAndSwitch,
+    MultiCli,
+}
+
 #[derive(Debug, Clone)]
 pub struct PendingPlan {
     pub user_prompt: String,
     pub decision: RouteDecision,
+    pub consent_kind: ConsentKind,
     pub consent_reason: String,
     pub alternatives: Vec<ModelTarget>,
     /// `0` = accept router's proposed decision; `1..=alternatives.len()` = pick that alternative model.
@@ -148,6 +158,7 @@ pub struct ModePickerState {
     pub open: bool,
     pub routing_mode: RoutingMode,
     pub permission_mode: PermissionMode,
+    pub tier: Option<String>,
     pub all_targets: Vec<ModelTarget>,
     pub filter: String,
     pub selected_target_idx: usize,
@@ -159,6 +170,23 @@ impl ModePickerState {
         permission_mode: PermissionMode,
         discovered: &[ModelTarget],
     ) -> Self {
+        let mut picker = Self {
+            open: false,
+            routing_mode: config.routing_mode,
+            permission_mode,
+            tier: config.tier.clone(),
+            all_targets: Vec::new(),
+            filter: String::new(),
+            selected_target_idx: 0,
+        };
+        picker.rebuild_targets(config, discovered);
+        picker
+    }
+
+    pub fn rebuild_targets(&mut self, config: &Config, discovered: &[ModelTarget]) {
+        let mut probe_cfg = config.clone();
+        probe_cfg.tier = self.tier.clone();
+
         let mut all_targets: Vec<ModelTarget> = Vec::new();
         let mut push_unique = |t: ModelTarget| {
             if !all_targets
@@ -169,18 +197,18 @@ impl ModePickerState {
             }
         };
 
-        push_unique(config.single_target.clone());
+        push_unique(probe_cfg.single_target.clone());
         for level in [
             EffortLevel::Low,
             EffortLevel::Medium,
             EffortLevel::High,
             EffortLevel::Deep,
         ] {
-            for t in config.tiers.targets_for(level) {
+            for t in probe_cfg.tiers.targets_for(level) {
                 push_unique(t.clone());
             }
         }
-        for (name, pcfg) in &config.providers {
+        for (name, pcfg) in &probe_cfg.providers {
             if pcfg.enabled {
                 push_unique(ModelTarget::new(
                     name,
@@ -193,6 +221,8 @@ impl ModePickerState {
             push_unique(t.clone());
         }
 
+        all_targets.retain(|t| probe_cfg.allows(&t.provider, &t.model));
+
         let selected_target_idx = all_targets
             .iter()
             .position(|t| {
@@ -200,14 +230,8 @@ impl ModePickerState {
             })
             .unwrap_or(0);
 
-        Self {
-            open: false,
-            routing_mode: config.routing_mode,
-            permission_mode,
-            all_targets,
-            filter: String::new(),
-            selected_target_idx,
-        }
+        self.all_targets = all_targets;
+        self.selected_target_idx = selected_target_idx;
     }
 
     pub fn filtered_targets(&self) -> Vec<&ModelTarget> {
@@ -219,6 +243,41 @@ impl ModePickerState {
             .iter()
             .filter(|t| t.display_id().to_ascii_lowercase().contains(&q))
             .collect()
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ConfigEditorState {
+    pub open: bool,
+    pub path: PathBuf,
+    pub buffer: InputBuffer,
+    pub scroll: usize,
+    pub error: Option<String>,
+    pub dirty: bool,
+    pub open_external_requested: bool,
+}
+
+impl ConfigEditorState {
+    pub fn open_from_config(config: &Config) -> Self {
+        let path = Config::global_config_path().unwrap_or_else(|_| PathBuf::from("config.toml"));
+        let raw = if path.exists() {
+            std::fs::read_to_string(&path)
+                .unwrap_or_else(|_| toml::to_string_pretty(config).unwrap_or_default())
+        } else {
+            toml::to_string_pretty(config).unwrap_or_default()
+        };
+        let mut buffer = InputBuffer::default();
+        buffer.insert(&raw);
+        buffer.move_to_start();
+        Self {
+            open: true,
+            path,
+            buffer,
+            scroll: 0,
+            error: None,
+            dirty: false,
+            open_external_requested: false,
+        }
     }
 }
 
@@ -235,12 +294,18 @@ pub struct UiRegions {
     pub input_pane: Rect,
     pub workers_pane: Rect,
     pub diff_pane: Rect,
+    pub diff_files_pane: Rect,
+    pub diff_back_bar: Rect,
+    pub diff_content_pane: Rect,
+    pub diff_zoom_modal: Rect,
     pub mode_modal: Rect,
     pub mode_routing_row: Rect,
+    pub mode_tier_row: Rect,
     pub mode_perm_row: Rect,
     pub mode_list_pane: Rect,
     pub consent_modal: Rect,
     pub consent_list_pane: Rect,
+    pub config_editor_modal: Rect,
 }
 
 impl UiRegions {
@@ -270,6 +335,7 @@ pub struct AppState {
     pub setup_infos: Vec<ProviderSetupInfo>,
     pub setup_wizard: SetupWizardState,
     pub mode_picker: ModePickerState,
+    pub config_editor: ConfigEditorState,
     pub git: GitSnapshot,
     pub entries: Vec<ChatEntry>,
     pub live_streams: Vec<LiveWorkerStream>,
@@ -281,14 +347,29 @@ pub struct AppState {
     pub pending_plan: Option<PendingPlan>,
     pub queued_prompts: VecDeque<String>,
     pub active_abort: Option<AbortHandle>,
+    pub current_run_id: u64,
     pub busy: bool,
     pub status_message: String,
-    pub input: String,
+    pub input: InputBuffer,
+    pub prompt_history: Vec<String>,
+    pub history_cursor: Option<usize>,
+    pub history_draft: String,
     pub chat_scroll: u16,
     pub chat_max_scroll: u16,
     pub diff_scroll: u16,
+    pub diff_max_scroll: u16,
+    pub diff_hscroll: u16,
+    pub diff_wrap: bool,
+    pub diff_zoomed: bool,
+    /// Cursor index inside the Source Control changed-files list.
+    pub diff_file_cursor: usize,
+    /// `None` = Source Control file list view; `Some(idx)` = viewing ONLY that file's diff.
+    pub diff_selected_file: Option<usize>,
     pub auto_scroll_chat: bool,
     pub mouse_capture: bool,
+    pub show_left_pane: bool,
+    pub show_right_pane: bool,
+    pub confirm_delete_session_id: Option<String>,
     pub left_pct: u16,
     pub right_pct: u16,
     pub dragging_divider: Option<DividerDrag>,
@@ -383,6 +464,7 @@ impl AppState {
             setup_infos,
             setup_wizard,
             mode_picker,
+            config_editor: ConfigEditorState::default(),
             git: GitSnapshot::default(),
             entries,
             live_streams: Vec::new(),
@@ -394,22 +476,121 @@ impl AppState {
             pending_plan: None,
             queued_prompts: VecDeque::new(),
             active_abort: None,
+            current_run_id: 0,
             busy: false,
             status_message:
-                "F2/Ctrl+O: Mode | F3: Text-Select/Mouse | Shift+Tab: Perms | /copy | /help"
+                "F2: Mode/Tier | F4: Tier | F5/F6: Panes | F7: Diff | F8: Config | Shift+Tab: Perms"
                     .to_string(),
-            input: String::new(),
+            input: InputBuffer::default(),
+            prompt_history: Vec::new(),
+            history_cursor: None,
+            history_draft: String::new(),
             chat_scroll: 0,
             chat_max_scroll: 0,
             diff_scroll: 0,
+            diff_max_scroll: 0,
+            diff_hscroll: 0,
+            diff_wrap: true,
+            diff_zoomed: false,
+            diff_file_cursor: 0,
+            diff_selected_file: None,
             auto_scroll_chat: true,
             mouse_capture: true,
-            left_pct: 23,
+            show_left_pane: true,
+            show_right_pane: true,
+            confirm_delete_session_id: None,
+            left_pct: 22,
             right_pct: 30,
             dragging_divider: None,
             regions: UiRegions::default(),
             should_quit: false,
         }
+    }
+
+    pub fn push_prompt_history(&mut self, prompt: &str) {
+        let trimmed = prompt.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        if self.prompt_history.last().map(String::as_str) != Some(trimmed) {
+            self.prompt_history.push(trimmed.to_string());
+            if self.prompt_history.len() > 100 {
+                self.prompt_history.remove(0);
+            }
+        }
+        self.history_cursor = None;
+        self.history_draft.clear();
+    }
+
+    pub fn history_prev(&mut self) -> bool {
+        if self.prompt_history.is_empty() {
+            return false;
+        }
+        let next_idx = match self.history_cursor {
+            None => {
+                self.history_draft = self.input.text().to_string();
+                self.prompt_history.len() - 1
+            }
+            Some(0) => return true,
+            Some(i) => i - 1,
+        };
+        self.history_cursor = Some(next_idx);
+        let text = self.prompt_history[next_idx].clone();
+        self.input.clear();
+        self.input.insert(&text);
+        true
+    }
+
+    pub fn history_next(&mut self) -> bool {
+        let Some(idx) = self.history_cursor else {
+            return false;
+        };
+        if idx + 1 >= self.prompt_history.len() {
+            self.history_cursor = None;
+            let draft = std::mem::take(&mut self.history_draft);
+            self.input.clear();
+            self.input.insert(&draft);
+        } else {
+            let next_idx = idx + 1;
+            self.history_cursor = Some(next_idx);
+            let text = self.prompt_history[next_idx].clone();
+            self.input.clear();
+            self.input.insert(&text);
+        }
+        true
+    }
+
+    pub fn select_next_diff_file(&mut self) {
+        if self.git.files.is_empty() {
+            self.diff_selected_file = None;
+            self.diff_file_cursor = 0;
+            return;
+        }
+        let next = match self.diff_selected_file {
+            Some(i) => (i + 1) % self.git.files.len(),
+            None => self.diff_file_cursor.min(self.git.files.len() - 1),
+        };
+        self.diff_file_cursor = next;
+        self.diff_selected_file = Some(next);
+        self.diff_scroll = 0;
+        self.diff_hscroll = 0;
+    }
+
+    pub fn select_prev_diff_file(&mut self) {
+        if self.git.files.is_empty() {
+            self.diff_selected_file = None;
+            self.diff_file_cursor = 0;
+            return;
+        }
+        let prev = match self.diff_selected_file {
+            Some(0) => self.git.files.len() - 1,
+            Some(i) => i - 1,
+            None => self.diff_file_cursor.min(self.git.files.len() - 1),
+        };
+        self.diff_file_cursor = prev;
+        self.diff_selected_file = Some(prev);
+        self.diff_scroll = 0;
+        self.diff_hscroll = 0;
     }
 
     pub fn upsert_worker(&mut self, update: WorkerUpdate) {
@@ -529,6 +710,9 @@ impl AppState {
 
     pub fn available_alternatives(&self) -> Vec<ModelTarget> {
         let mut list = Vec::new();
+        let Ok(config) = self.config.scoped(&self.discovered_models) else {
+            return list;
+        };
         let mut push_unique = |t: ModelTarget| {
             if !list
                 .iter()
@@ -543,7 +727,7 @@ impl AppState {
             EffortLevel::High,
             EffortLevel::Deep,
         ] {
-            for t in self.config.tiers.targets_for(level) {
+            for t in config.tiers.targets_for(level) {
                 let eligible = self.quotas.is_empty()
                     || self
                         .quotas
@@ -629,10 +813,15 @@ pub fn build_usage_guide(config: &Config, setup_infos: &[ProviderSetupInfo]) -> 
            • /pipeline                           Build with one provider, then auto-review answer + git diff with another\n\
            • /single [cli[:model]]               Direct single-CLI wrapper (zero routing overhead)\n\n\
          Commands & Shortcuts:\n\
-           • F2 / Ctrl+O   Interactive Mode & Model Selector (all discovered models + type-to-filter)\n\
-           • Esc / /stop   Stop active execution immediately (Enter while busy queues a side message)\n\
+           • F2 / Ctrl+O   Interactive Mode, Tier & Model Selector (type-to-filter)\n\
+           • F4 / /tier    Cycle model tier (off -> cheap -> mid -> expensive)\n\
+           • F5 / F6       Toggle Left (Sessions/Limits) or Right (Workers/Diff) pane\n\
+           • F7 / z        Zoom/expand the Git Diff viewer (in Diff: [/] files, w wrap, h/l pan)\n\
+           • F8 / /config  Open config.toml editor (Ctrl+S saves & hot-reloads, Ctrl+E for $EDITOR)\n\
+           • Esc / /stop   Stop active execution immediately (Enter while busy queues a message)\n\
            • F3 / /mouse   Toggle Mouse Clicks vs Free Text Selection (or hold Shift+drag)\n\
-           • Shift+Tab     Quick-cycle permissions (ASK -> CODE -> YOLO)\n\
+           • Shift+Tab     Cycle permissions (PLAN read-only -> CODE auto-edit -> YOLO full-auto)\n\
+           • Shift+Enter   New line (also Alt+Enter, Ctrl+J, or end the line with \\)\n\
            • /copy         Copy latest reply to clipboard  |  /setup  CLI install guide\n\
            • Drag borders  Resize Left/Center/Right panes with the mouse"
     )

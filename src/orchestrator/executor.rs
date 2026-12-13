@@ -8,7 +8,7 @@ use tokio::task::JoinSet;
 
 use crate::config::{Config, EffortLevel, ModelTarget, PermissionMode};
 use crate::git::capture_git_snapshot;
-use crate::orchestrator::context::prepare_prompt_for_provider;
+use crate::orchestrator::context::{prepare_handoff_prompt, prepare_prompt_for_provider};
 use crate::orchestrator::router::{RouteDecision, Subtask};
 use crate::providers::{ProviderRegistry, ProviderRequest, StreamEvent, TurnOutcome};
 use crate::quota::{ProviderQuotaStatus, QuotaManager};
@@ -236,6 +236,7 @@ impl Executor {
                 }
             });
 
+            let used_native_resume = prepared.native_session_id.is_some();
             let req = ProviderRequest {
                 prompt: prepared.prompt,
                 model: target.model.clone(),
@@ -245,8 +246,45 @@ impl Executor {
                 native_session_id: prepared.native_session_id,
             };
 
-            let outcome = adapter.run_turn(&worker_id, req, stx).await;
+            let mut outcome = adapter.run_turn(&worker_id, req, stx).await;
             let _ = fwd_handle.await;
+
+            // If a native --resume session failed (e.g. expired/deleted by the provider CLI),
+            // clear the stale native session ID and retry once with kern's unified SQLite handoff.
+            let resume_failed = used_native_resume
+                && match &outcome {
+                    Ok(out) => !out.rate_limited && out.error_message.is_some(),
+                    Err(_) => true,
+                };
+            if resume_failed {
+                let _ = self
+                    .storage
+                    .clear_native_session_id(session_id, &target.provider);
+                let handoff = prepare_handoff_prompt(
+                    &self.storage,
+                    session_id,
+                    user_prompt,
+                    changed_files,
+                    self.config.handoff_recent_turns,
+                );
+                let (stx2, mut srx2) = mpsc::unbounded_channel();
+                let fwd_tx2 = tx.clone();
+                let fwd_handle2 = tokio::spawn(async move {
+                    while let Some(ev) = srx2.recv().await {
+                        let _ = fwd_tx2.send(ExecEvent::Stream(ev));
+                    }
+                });
+                let retry_req = ProviderRequest {
+                    prompt: handoff.prompt,
+                    model: target.model.clone(),
+                    effort: target.effort,
+                    permission_mode,
+                    workspace: workspace.clone(),
+                    native_session_id: None,
+                };
+                outcome = adapter.run_turn(&worker_id, retry_req, stx2).await;
+                let _ = fwd_handle2.await;
+            }
 
             match outcome {
                 Ok(out) if !out.rate_limited && out.error_message.is_none() => {

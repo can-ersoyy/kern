@@ -419,7 +419,9 @@ impl ProviderAdapter for AgyAdapter {
                 cmd.arg("--mode").arg("accept-edits");
             }
             PermissionMode::Yolo => {
-                cmd.arg("--dangerously-skip-permissions");
+                cmd.arg("--mode")
+                    .arg("auto")
+                    .arg("--dangerously-skip-permissions");
             }
         }
 
@@ -554,19 +556,36 @@ impl ProviderAdapter for AgyAdapter {
             return Ok(Vec::new());
         }
         let text = String::from_utf8_lossy(&out.stdout);
-        let models = text
-            .lines()
-            .filter_map(|line| {
-                let first = line.split('\t').next()?.trim();
-                if first.is_empty() || first.starts_with("Fetching") {
-                    None
-                } else {
-                    Some(first.to_string())
-                }
-            })
-            .collect();
-        Ok(models)
+        Ok(parse_agy_models_output(&text))
     }
+}
+
+pub fn parse_agy_models_output(text: &str) -> Vec<String> {
+    let mut models = Vec::new();
+    for raw_line in text.lines() {
+        // Strip carriage-return spinner updates (e.g. "\r⠋ Fetching...\rgemini-4-neon-high  ...")
+        let line = raw_line.rsplit('\r').next().unwrap_or(raw_line).trim();
+        if line.is_empty() || line.starts_with("Fetching") {
+            continue;
+        }
+        let first = line
+            .split(|c: char| c == '\t' || c.is_whitespace())
+            .next()
+            .unwrap_or("")
+            .trim();
+        if first.is_empty()
+            || first.starts_with("Fetching")
+            || !first
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '/' | ':'))
+        {
+            continue;
+        }
+        if !models.iter().any(|m| m == first) {
+            models.push(first.to_string());
+        }
+    }
+    models
 }
 
 #[cfg(test)]
@@ -600,5 +619,19 @@ mod tests {
         assert_eq!(outcome.usage.input_tokens, 50);
         assert_eq!(outcome.usage.thinking_tokens, 5);
         assert!(!events.is_empty());
+    }
+
+    #[test]
+    fn parses_agy_models_with_spinner_tabs_and_spaces() {
+        let tty_out = "\r⠋ Fetching available models...\r⠙ Fetching available models...\rgemini-4-neon-high             Gemini 4 Neon (High)\ngemini-4-carbon-medium\tGemini 4 Carbon (Medium)\nFetching available models...\nclaude-sonnet-5-5-high         Claude Sonnet 5.5 (High)\n";
+        let models = parse_agy_models_output(tty_out);
+        assert_eq!(
+            models,
+            vec![
+                "gemini-4-neon-high",
+                "gemini-4-carbon-medium",
+                "claude-sonnet-5-5-high",
+            ]
+        );
     }
 }

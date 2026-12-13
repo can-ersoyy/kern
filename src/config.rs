@@ -7,6 +7,8 @@ use anyhow::{Context, Result};
 use directories::ProjectDirs;
 use serde::{Deserialize, Serialize};
 
+use crate::tiers::{default_model_tiers, ModelTiers};
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum RoutingMode {
@@ -88,9 +90,17 @@ impl PermissionMode {
 
     pub fn label(&self) -> &'static str {
         match self {
-            Self::Ask => "ASK (read-only)",
+            Self::Ask => "PLAN (read-only)",
             Self::Code => "CODE (auto-edit)",
             Self::Yolo => "YOLO (full-auto)",
+        }
+    }
+
+    pub fn short_label(&self) -> &'static str {
+        match self {
+            Self::Ask => "PLAN",
+            Self::Code => "CODE",
+            Self::Yolo => "YOLO",
         }
     }
 
@@ -211,7 +221,7 @@ pub struct RouterConfig {
     #[serde(default = "default_true")]
     pub fast_path: bool,
     /// Ask for user consent whenever automatic routing switches to a different model.
-    #[serde(default = "default_true")]
+    #[serde(default)]
     pub confirm_model_switch: bool,
     /// Ask for user consent before using high/deep effort or expensive flagship models.
     #[serde(default = "default_true")]
@@ -237,7 +247,7 @@ impl Default for RouterConfig {
             timeout_secs: default_router_timeout(),
             confirm_multi_cli: true,
             fast_path: true,
-            confirm_model_switch: true,
+            confirm_model_switch: false,
             confirm_expensive: true,
         }
     }
@@ -333,6 +343,11 @@ pub struct Config {
     pub providers: BTreeMap<String, ProviderConfig>,
     #[serde(default)]
     pub tiers: EffortTiers,
+    /// Active model tier (cheap/mid/expensive); unset means no restriction.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tier: Option<String>,
+    #[serde(default = "default_model_tiers")]
+    pub model_tiers: ModelTiers,
     #[serde(default = "default_handoff_turns")]
     pub handoff_recent_turns: usize,
     #[serde(default = "default_cooldown_secs")]
@@ -401,6 +416,8 @@ impl Default for Config {
             router: RouterConfig::default(),
             providers: default_providers(),
             tiers: EffortTiers::default(),
+            tier: None,
+            model_tiers: default_model_tiers(),
             handoff_recent_turns: default_handoff_turns(),
             default_rate_limit_cooldown_secs: default_cooldown_secs(),
         }
@@ -439,9 +456,14 @@ impl Config {
             existed = true;
             let raw = std::fs::read_to_string(&local_path)
                 .with_context(|| format!("Failed to read {}", local_path.display()))?;
-            let local_cfg = toml::from_str::<Config>(&raw)
+            let overlay: toml::Value = toml::from_str(&raw)
                 .with_context(|| format!("Failed to parse {}", local_path.display()))?;
-            config = local_cfg;
+            let mut base = toml::Value::try_from(&config)
+                .context("Failed to serialize base config for local overlay")?;
+            merge_toml_values(&mut base, overlay);
+            config = base
+                .try_into::<Config>()
+                .with_context(|| format!("Failed to apply local overrides from {}", local_path.display()))?;
         }
 
         Ok((config, existed))
@@ -481,6 +503,24 @@ impl Config {
     }
 }
 
+fn merge_toml_values(base: &mut toml::Value, overlay: toml::Value) {
+    match (base, overlay) {
+        (toml::Value::Table(base_map), toml::Value::Table(overlay_map)) => {
+            for (k, v) in overlay_map {
+                match base_map.get_mut(&k) {
+                    Some(existing) => merge_toml_values(existing, v),
+                    None => {
+                        base_map.insert(k, v);
+                    }
+                }
+            }
+        }
+        (base_slot, overlay_val) => {
+            *base_slot = overlay_val;
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -504,5 +544,17 @@ mod tests {
         assert_eq!(PermissionMode::from_str("code").unwrap(), PermissionMode::Code);
         assert_eq!(PermissionMode::from_str("yolo").unwrap(), PermissionMode::Yolo);
         assert!(PermissionMode::from_str("invalid").is_err());
+    }
+
+    #[test]
+    fn partial_toml_overlay_preserves_base_fields() {
+        let mut base = toml::Value::try_from(Config::default()).unwrap();
+        let overlay: toml::Value = toml::from_str("tier = \"cheap\"\ndefault_mode = \"ask\"\n").unwrap();
+        merge_toml_values(&mut base, overlay);
+        let merged: Config = base.try_into().unwrap();
+        assert_eq!(merged.tier.as_deref(), Some("cheap"));
+        assert_eq!(merged.default_mode, PermissionMode::Ask);
+        assert_eq!(merged.router.primary.provider, "agy");
+        assert_eq!(merged.providers.len(), 3);
     }
 }

@@ -5,13 +5,14 @@ pub mod opencode;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::Result;
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use tokio::sync::mpsc;
 
-use crate::config::{Config, EffortLevel, PermissionMode};
+use crate::config::{Config, EffortLevel, ModelTarget, PermissionMode};
 use crate::storage::UsageStats;
 
 #[derive(Debug, Clone)]
@@ -165,6 +166,32 @@ impl ProviderRegistry {
         }
         out
     }
+}
+
+/// Asks every installed CLI which models it currently offers.
+pub async fn discover_models(registry: &ProviderRegistry) -> Vec<ModelTarget> {
+    let mut all = Vec::new();
+    for adapter in registry.all() {
+        if !adapter.is_available() {
+            continue;
+        }
+        let listing = tokio::time::timeout(Duration::from_secs(8), adapter.list_models()).await;
+        if let Ok(Ok(models)) = listing {
+            for m in models {
+                let effort = if m.contains("xhigh") || m.contains("opus") {
+                    EffortLevel::Deep
+                } else if m.contains("high") || m.contains("sonnet") {
+                    EffortLevel::High
+                } else if m.contains("low") || m.contains("haiku") || m.contains("free") {
+                    EffortLevel::Low
+                } else {
+                    EffortLevel::Medium
+                };
+                all.push(ModelTarget::new(adapter.name(), m, effort));
+            }
+        }
+    }
+    all
 }
 
 pub fn looks_like_rate_limit(text: &str) -> bool {

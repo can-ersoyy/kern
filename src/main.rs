@@ -5,6 +5,7 @@ mod providers;
 mod quota;
 mod setup;
 mod storage;
+mod tiers;
 mod tui;
 
 use std::io::Write;
@@ -19,7 +20,7 @@ use crate::config::{Config, EffortLevel, PermissionMode, RoutingMode};
 use crate::git::capture_git_snapshot;
 use crate::orchestrator::executor::{ExecEvent, Executor};
 use crate::orchestrator::router::{RouteDecision, Router};
-use crate::providers::{ProviderRegistry, StreamEvent};
+use crate::providers::{discover_models, ProviderRegistry, StreamEvent};
 use crate::quota::QuotaManager;
 use crate::setup::{build_auto_config, format_setup_guide, inspect_providers};
 use crate::storage::{Storage, UsageStats};
@@ -42,6 +43,10 @@ struct Cli {
     /// Shorthand to launch in single-CLI wrapper mode with a specific cli[:model] (e.g. claude:sonnet)
     #[arg(long)]
     single: Option<String>,
+
+    /// Limit automatic model choice to a tier: cheap, mid, expensive, or off
+    #[arg(long, global = true)]
+    tier: Option<String>,
 
     #[command(subcommand)]
     command: Option<Commands>,
@@ -96,7 +101,7 @@ async fn main() -> Result<()> {
             print!("{}", format_setup_guide(&infos));
             Ok(())
         }
-        Some(Commands::Limits) => cmd_limits(&workspace).await,
+        Some(Commands::Limits) => cmd_limits(&workspace, cli.tier).await,
         Some(Commands::Sessions) => cmd_sessions().await,
         Some(Commands::Run {
             prompt,
@@ -113,12 +118,14 @@ async fn main() -> Result<()> {
                 effort,
                 cli.routing,
                 cli.single,
+                cli.tier,
                 resume,
             )
             .await
         }
         Some(Commands::Resume { query }) => {
             let (mut cfg, existed) = Config::load(&workspace)?;
+            apply_tier(&mut cfg, cli.tier);
             if let Some(rm) = cli.routing {
                 cfg.routing_mode = rm;
             }
@@ -142,6 +149,7 @@ async fn main() -> Result<()> {
         }
         None => {
             let (mut cfg, existed) = Config::load(&workspace)?;
+            apply_tier(&mut cfg, cli.tier);
             if let Some(rm) = cli.routing {
                 cfg.routing_mode = rm;
             }
@@ -154,6 +162,12 @@ async fn main() -> Result<()> {
             let quota = Arc::new(QuotaManager::new(cfg.clone(), db.clone(), registry.clone()));
             tui::run_tui(workspace, cfg, !existed, None, db, registry, quota).await
         }
+    }
+}
+
+fn apply_tier(cfg: &mut Config, tier: Option<String>) {
+    if let Some(t) = tier {
+        cfg.tier = (t != "off").then_some(t);
     }
 }
 
@@ -172,7 +186,9 @@ async fn cmd_init(workspace: &Path) -> Result<()> {
         None => Vec::new(),
     };
 
-    let auto_cfg = build_auto_config(&infos, &agy_models, &opencode_models);
+    let mut auto_cfg = build_auto_config(&infos, &agy_models, &opencode_models);
+    auto_cfg.tier = existing.tier.clone();
+    auto_cfg.model_tiers = existing.model_tiers.clone();
     let path = auto_cfg.save_global()?;
     println!("\nSaved config to {}", path.display());
     println!(
@@ -193,13 +209,23 @@ async fn cmd_init(workspace: &Path) -> Result<()> {
     Ok(())
 }
 
-async fn cmd_limits(workspace: &Path) -> Result<()> {
-    let (cfg, _) = Config::load(workspace)?;
+async fn cmd_limits(workspace: &Path, tier_override: Option<String>) -> Result<()> {
+    let (mut cfg, _) = Config::load(workspace)?;
+    apply_tier(&mut cfg, tier_override);
     let db = Storage::open(&Config::default_db_path()?)?;
     let registry = Arc::new(ProviderRegistry::from_config(&cfg));
-    let quota = QuotaManager::new(cfg, db, registry);
-    let statuses = quota.snapshot().await;
+    let quota = QuotaManager::new(cfg.clone(), db, registry.clone());
+    let mut statuses = quota.snapshot().await;
+    if cfg.tier.is_some() {
+        let discovered = discover_models(&registry).await;
+        if let Ok(scoped) = cfg.scoped(&discovered) {
+            statuses = scoped.scope_quotas(&statuses);
+        }
+    }
 
+    if let Some(ref t) = cfg.tier {
+        println!("Active model tier: {t}");
+    }
     println!("Provider Limits & Usage:");
     for q in statuses {
         let state = if !q.installed {
@@ -270,9 +296,11 @@ async fn cmd_run(
     effort: Option<EffortLevel>,
     routing_override: Option<RoutingMode>,
     single_override: Option<String>,
+    tier_override: Option<String>,
     resume: Option<String>,
 ) -> Result<()> {
     let (mut cfg, _) = Config::load(workspace)?;
+    apply_tier(&mut cfg, tier_override);
     if let Some(rm) = routing_override {
         cfg.routing_mode = rm;
     }
@@ -283,6 +311,9 @@ async fn cmd_run(
     let db = Storage::open(&Config::default_db_path()?)?;
     let registry = Arc::new(ProviderRegistry::from_config(&cfg));
     let quota = Arc::new(QuotaManager::new(cfg.clone(), db.clone(), registry.clone()));
+    if cfg.tier.is_some() {
+        cfg = cfg.scoped(&discover_models(&registry).await)?;
+    }
 
     let perm_mode = mode.unwrap_or(cfg.default_mode);
     let session = if let Some(ref q) = resume {
@@ -318,7 +349,7 @@ async fn cmd_run(
     let git = capture_git_snapshot(workspace).await;
     let router = Router::new(cfg.clone(), registry.clone(), quota.clone());
     let decision = router
-        .route(&prompt, "", &quotas, manual.as_ref(), effort)
+        .route(&prompt, "", &quotas, manual.as_ref(), effort, perm_mode)
         .await;
 
     let (tx, mut rx) = mpsc::unbounded_channel();

@@ -3,7 +3,7 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
-use crate::config::{Config, EffortLevel, ModelTarget, RoutingMode};
+use crate::config::{Config, EffortLevel, ModelTarget, PermissionMode, RoutingMode};
 use crate::providers::ProviderRegistry;
 use crate::quota::{ProviderQuotaStatus, QuotaManager};
 
@@ -112,6 +112,7 @@ impl Router {
         quotas: &[ProviderQuotaStatus],
         manual_override: Option<&ModelTarget>,
         forced_effort: Option<EffortLevel>,
+        permission_mode: PermissionMode,
     ) -> RouteDecision {
         if let Some(target) = manual_override {
             return RouteDecision::Single {
@@ -134,6 +135,11 @@ impl Router {
                 routed_by: "single-mode".to_string(),
             };
         }
+
+        // Providers outside the model tier may still classify the prompt, never do the work.
+        let all_quotas = quotas;
+        let scoped_quotas = self.config.scope_quotas(quotas);
+        let quotas = scoped_quotas.as_slice();
 
         if self.config.routing_mode == RoutingMode::Council {
             let eff = forced_effort.unwrap_or(EffortLevel::Medium);
@@ -177,12 +183,17 @@ impl Router {
             };
         }
 
-        let routing_prompt =
-            self.build_routing_prompt(user_prompt, recent_context, quotas, forced_effort);
+        let routing_prompt = self.build_routing_prompt(
+            user_prompt,
+            recent_context,
+            quotas,
+            forced_effort,
+            permission_mode,
+        );
 
         // Try [router.primary, ...router.fallbacks] in order, skipping ineligible providers.
         for candidate in self.config.router.candidates() {
-            let Some(status) = quotas.iter().find(|q| q.provider == candidate.provider) else {
+            let Some(status) = all_quotas.iter().find(|q| q.provider == candidate.provider) else {
                 continue;
             };
             if !status.eligible {
@@ -206,6 +217,7 @@ impl Router {
                         &self.config,
                         quotas,
                         forced_effort,
+                        permission_mode,
                         &candidate.display_id(),
                     ) {
                         return decision;
@@ -241,6 +253,7 @@ impl Router {
         recent_context: &str,
         quotas: &[ProviderQuotaStatus],
         forced_effort: Option<EffortLevel>,
+        permission_mode: PermissionMode,
     ) -> String {
         let mut providers_desc = String::new();
         for q in quotas {
@@ -277,6 +290,25 @@ impl Router {
             .map(|e| format!("User forced effort level: {}.", e.as_str()))
             .unwrap_or_else(|| "Choose effort level (low, medium, high, deep).".to_string());
 
+        let tier_rule = match self.config.tier {
+            Some(ref t) => {
+                format!("7. The user selected the '{t}' model tier: use ONLY tier table models.")
+            }
+            None => String::new(),
+        };
+
+        let perm_rule = match permission_mode {
+            PermissionMode::Ask => {
+                "8. Active permission mode is PLAN (read-only): every subtask MUST have read_only=true; do not schedule file edits."
+            }
+            PermissionMode::Code => {
+                "8. Active permission mode is CODE (auto-edit): file edits are allowed."
+            }
+            PermissionMode::Yolo => {
+                "8. Active permission mode is YOLO (full-auto): file edits and shell commands are allowed."
+            }
+        };
+
         format!(
             r#"You are the kern multi-CLI orchestrator router.
 Decide how to execute the user's request across available coding CLIs, balancing provider specialties and remaining quotas.
@@ -293,6 +325,8 @@ Rules:
 4. ONLY pick providers with eligible=true. Prefer models listed in the effort tier table below.
 5. Keep reasons concise (1 sentence).
 6. {effort_hint}
+{tier_rule}
+{perm_rule}
 
 Available providers & live limits:
 {providers_desc}
@@ -482,6 +516,7 @@ pub fn parse_route_decision(
     config: &Config,
     quotas: &[ProviderQuotaStatus],
     forced_effort: Option<EffortLevel>,
+    permission_mode: PermissionMode,
     routed_by: &str,
 ) -> anyhow::Result<RouteDecision> {
     let parsed: RawRouteJson = serde_json::from_str(raw_json)?;
@@ -495,6 +530,12 @@ pub fn parse_route_decision(
                 let fallback = select_eligible_target(config, quotas, st.effort);
                 st.provider = fallback.provider;
                 st.model = fallback.model;
+            }
+            let clamped = config.clamp(&st.provider, &st.model, st.effort);
+            st.provider = clamped.provider;
+            st.model = clamped.model;
+            if permission_mode == PermissionMode::Ask {
+                st.read_only = true;
             }
             sanitized.push(st);
         }
@@ -510,7 +551,7 @@ pub fn parse_route_decision(
         (Some(p), Some(m))
             if !m.trim().is_empty() && quotas.iter().any(|q| q.provider == p && q.eligible) =>
         {
-            ModelTarget::new(p, m, effort)
+            config.clamp(&p, &m, effort)
         }
         _ => select_eligible_target(config, quotas, effort),
     };
@@ -576,7 +617,15 @@ mod tests {
         let quotas = mock_quotas(false, true, true);
 
         let single_json = r#"{"mode":"single","reason":"Quick question","effort":"low","provider":"agy","model":"gemini-4-hydrogen-low"}"#;
-        let d = parse_route_decision(single_json, &cfg, &quotas, None, "opencode:free").unwrap();
+        let d = parse_route_decision(
+            single_json,
+            &cfg,
+            &quotas,
+            None,
+            PermissionMode::Code,
+            "opencode:free",
+        )
+        .unwrap();
         match d {
             RouteDecision::Single { target, .. } => {
                 // agy is ineligible -> should automatically pick claude (haiku) ahead of opencode free!
@@ -586,12 +635,48 @@ mod tests {
         }
 
         let decomp_json = r#"{"mode":"decomposed","reason":"Split research and edit","subtasks":[{"id":"t1","title":"Audit","prompt":"Read code","read_only":true,"effort":"low","provider":"agy","model":"gemini-4-hydrogen-low"},{"id":"t2","title":"Edit","prompt":"Apply fix","read_only":false,"effort":"high","provider":"claude","model":"sonnet","depends_on":["t1"]}]}"#;
-        let d2 = parse_route_decision(decomp_json, &cfg, &quotas, None, "opencode:free").unwrap();
+        let d2 = parse_route_decision(
+            decomp_json,
+            &cfg,
+            &quotas,
+            None,
+            PermissionMode::Ask,
+            "opencode:free",
+        )
+        .unwrap();
         match d2 {
             RouteDecision::Decomposed { subtasks, .. } => {
                 assert_eq!(subtasks.len(), 2);
                 assert_eq!(subtasks[0].provider, "claude");
                 assert_eq!(subtasks[1].provider, "claude");
+                // Read-only permission mode enforces read_only on all subtasks.
+                assert!(subtasks.iter().all(|s| s.read_only));
+            }
+            _ => panic!("expected decomposed"),
+        }
+    }
+
+    #[test]
+    fn decomposed_subtask_clamps_provider_and_model_for_active_tier() {
+        let cfg = Config {
+            tier: Some("expensive".to_string()),
+            ..Config::default()
+        };
+        let scoped = cfg
+            .scoped(&[ModelTarget::new(
+                "agy",
+                "gemini-4-neon-high",
+                EffortLevel::High,
+            )])
+            .unwrap();
+        let quotas = scoped.scope_quotas(&mock_quotas(true, true, true));
+        let json = r#"{"mode":"decomposed","reason":"Split","subtasks":[{"id":"t1","title":"Check","prompt":"Read","read_only":true,"effort":"low","provider":"opencode","model":"opencode/deepseek-v4.1-flash-free"}]}"#;
+        let d = parse_route_decision(json, &scoped, &quotas, None, PermissionMode::Code, "test")
+            .unwrap();
+        match d {
+            RouteDecision::Decomposed { subtasks, .. } => {
+                assert_eq!(subtasks[0].provider, "claude");
+                assert_eq!(subtasks[0].model, "opus");
             }
             _ => panic!("expected decomposed"),
         }
