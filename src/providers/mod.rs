@@ -10,10 +10,27 @@ use std::time::Duration;
 use anyhow::Result;
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 
 use crate::config::{Config, EffortLevel, ModelTarget, PermissionMode};
 use crate::storage::UsageStats;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PermissionDecision {
+    AllowOnce,
+    AllowSession,
+    Deny,
+}
+
+#[derive(Debug)]
+pub struct ToolPermissionRequest {
+    pub provider: String,
+    pub tool_name: String,
+    pub input_summary: String,
+    pub reply: oneshot::Sender<PermissionDecision>,
+}
+
+pub type PermissionTx = mpsc::UnboundedSender<ToolPermissionRequest>;
 
 #[derive(Debug, Clone)]
 pub struct ProviderRequest {
@@ -23,6 +40,9 @@ pub struct ProviderRequest {
     pub permission_mode: PermissionMode,
     pub workspace: PathBuf,
     pub native_session_id: Option<String>,
+    pub allowed_tools: Vec<String>,
+    pub sandbox: bool,
+    pub permission_tx: Option<PermissionTx>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -133,6 +153,10 @@ impl ProviderRegistry {
             "opencode".to_string(),
             Arc::new(opencode::OpenCodeAdapter::new(
                 config.provider_binary("opencode"),
+                config
+                    .providers
+                    .get("opencode")
+                    .and_then(|p| p.server_url.clone()),
             )),
         );
         Self { adapters }

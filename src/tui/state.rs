@@ -1,4 +1,4 @@
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::time::Instant;
 
@@ -9,6 +9,7 @@ use crate::config::{Config, EffortLevel, ModelTarget, PermissionMode, RoutingMod
 use crate::git::GitSnapshot;
 use crate::orchestrator::executor::{WorkerState, WorkerUpdate};
 use crate::orchestrator::router::RouteDecision;
+use crate::providers::ToolPermissionRequest;
 use crate::quota::ProviderQuotaStatus;
 use crate::setup::ProviderSetupInfo;
 use crate::storage::{SessionRecord, TurnRecord, UsageStats};
@@ -345,6 +346,8 @@ pub struct AppState {
     pub workers: Vec<WorkerUpdate>,
     pub worker_index: HashMap<String, usize>,
     pub pending_plan: Option<PendingPlan>,
+    pub pending_permission: Option<ToolPermissionRequest>,
+    pub allowed_session_tools: HashSet<String>,
     pub queued_prompts: VecDeque<String>,
     pub active_abort: Option<AbortHandle>,
     pub current_run_id: u64,
@@ -474,6 +477,8 @@ impl AppState {
             workers: Vec::new(),
             worker_index: HashMap::new(),
             pending_plan: None,
+            pending_permission: None,
+            allowed_session_tools: HashSet::new(),
             queued_prompts: VecDeque::new(),
             active_abort: None,
             current_run_id: 0,

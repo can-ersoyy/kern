@@ -277,6 +277,9 @@ pub struct ProviderConfig {
     /// Minimum remaining fraction (0.0..=1.0) required before routing avoids this provider.
     #[serde(default = "default_min_remaining_fraction")]
     pub min_remaining_fraction: f64,
+    /// Optional server URL for warm-backend attachment (e.g. `opencode serve` URL).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server_url: Option<String>,
 }
 
 fn default_min_remaining_fraction() -> f64 {
@@ -352,6 +355,15 @@ pub struct Config {
     pub handoff_recent_turns: usize,
     #[serde(default = "default_cooldown_secs")]
     pub default_rate_limit_cooldown_secs: u64,
+    /// Optional pre-approved tool patterns passed to providers that support them (e.g. Claude `--allowed-tools`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub allowed_tools: Vec<String>,
+    /// Enable provider sandbox mode where supported (e.g. `agy --sandbox`).
+    #[serde(default)]
+    pub sandbox: bool,
+    /// Run independent edit subtasks in parallel using isolated git worktrees.
+    #[serde(default = "default_true")]
+    pub parallel_worktrees: bool,
 }
 
 fn default_single_target() -> ModelTarget {
@@ -378,6 +390,7 @@ fn default_providers() -> BTreeMap<String, ProviderConfig> {
             five_hour_token_cap: None,
             weekly_token_cap: None,
             min_remaining_fraction: 0.05,
+            server_url: None,
         },
     );
     map.insert(
@@ -390,6 +403,7 @@ fn default_providers() -> BTreeMap<String, ProviderConfig> {
             five_hour_token_cap: Some(2_000_000),
             weekly_token_cap: Some(15_000_000),
             min_remaining_fraction: 0.05,
+            server_url: None,
         },
     );
     map.insert(
@@ -402,6 +416,7 @@ fn default_providers() -> BTreeMap<String, ProviderConfig> {
             five_hour_token_cap: None,
             weekly_token_cap: None,
             min_remaining_fraction: 0.05,
+            server_url: None,
         },
     );
     map
@@ -420,6 +435,9 @@ impl Default for Config {
             model_tiers: default_model_tiers(),
             handoff_recent_turns: default_handoff_turns(),
             default_rate_limit_cooldown_secs: default_cooldown_secs(),
+            allowed_tools: Vec::new(),
+            sandbox: false,
+            parallel_worktrees: true,
         }
     }
 }

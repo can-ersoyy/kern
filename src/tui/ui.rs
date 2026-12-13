@@ -76,7 +76,9 @@ pub fn render(frame: &mut Frame, app: &mut AppState) {
 
     render_footer(frame, root[2], app);
 
-    if app.setup_wizard.open {
+    if app.pending_permission.is_some() {
+        render_permission_modal(frame, frame.area(), app);
+    } else if app.setup_wizard.open {
         render_setup_wizard_modal(frame, frame.area(), app);
     } else if app.config_editor.open {
         render_config_editor_modal(frame, frame.area(), app);
@@ -771,7 +773,8 @@ fn render_center_pane(frame: &mut Frame, area: Rect, app: &mut AppState) {
         );
     frame.render_widget(input_widget, chunks[2]);
 
-    let modal_open = app.setup_wizard.open
+    let modal_open = app.pending_permission.is_some()
+        || app.setup_wizard.open
         || app.config_editor.open
         || app.mode_picker.open
         || app.pending_plan.is_some()
@@ -1772,6 +1775,79 @@ fn count_wrapped_lines(lines: &[Line], width: usize) -> usize {
         total += wrapped;
     }
     total
+}
+
+fn render_permission_modal(frame: &mut Frame, area: Rect, app: &AppState) {
+    let Some(ref req) = app.pending_permission else {
+        return;
+    };
+    let popup = centered_rect_clamped(68, 48, 52, 12, area);
+    frame.render_widget(Clear, popup);
+
+    let outer = Block::default()
+        .title(format!(" Tool Permission Request ({}) ", req.provider))
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(Color::Yellow));
+    let inner = outer.inner(popup);
+    frame.render_widget(outer, popup);
+
+    let sections = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(2),
+            Constraint::Min(3),
+            Constraint::Length(2),
+        ])
+        .split(inner);
+
+    let header = Line::from(vec![
+        Span::styled(
+            "  Tool: ",
+            Style::default().fg(Color::DarkGray),
+        ),
+        Span::styled(
+            req.tool_name.clone(),
+            Style::default()
+                .fg(Color::Yellow)
+                .add_modifier(Modifier::BOLD),
+        ),
+    ]);
+    frame.render_widget(Paragraph::new(header), sections[0]);
+
+    let body = Paragraph::new(req.input_summary.clone())
+        .wrap(Wrap { trim: false })
+        .block(
+            Block::default()
+                .title(" Action Details ")
+                .borders(Borders::ALL)
+                .border_style(Style::default().fg(Color::DarkGray)),
+        );
+    frame.render_widget(body, sections[1]);
+
+    let hint = Line::from(vec![
+        Span::styled(
+            "  [y / Enter] ",
+            Style::default()
+                .fg(Color::Green)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::raw("Allow once   "),
+        Span::styled(
+            "[a] ",
+            Style::default()
+                .fg(Color::Cyan)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::raw("Allow for session   "),
+        Span::styled(
+            "[n / Esc] ",
+            Style::default()
+                .fg(Color::Red)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::raw("Deny"),
+    ]);
+    frame.render_widget(Paragraph::new(hint), sections[2]);
 }
 
 fn render_config_editor_modal(frame: &mut Frame, area: Rect, app: &mut AppState) {

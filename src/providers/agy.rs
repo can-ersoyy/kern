@@ -425,6 +425,10 @@ impl ProviderAdapter for AgyAdapter {
             }
         }
 
+        if req.sandbox {
+            cmd.arg("--sandbox");
+        }
+
         if let Some(ref sid) = req.native_session_id {
             cmd.arg("--resume").arg(sid);
         }

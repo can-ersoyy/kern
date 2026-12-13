@@ -27,7 +27,9 @@ use crate::config::{Config, EffortLevel, ModelTarget, PermissionMode, RoutingMod
 use crate::git::{capture_git_snapshot, GitSnapshot};
 use crate::orchestrator::executor::{ExecEvent, Executor};
 use crate::orchestrator::router::{RouteDecision, Router};
-use crate::providers::{discover_models, ProviderRegistry, StreamEvent};
+use crate::providers::{
+    discover_models, PermissionDecision, ProviderRegistry, StreamEvent, ToolPermissionRequest,
+};
 use crate::quota::{ProviderQuotaStatus, QuotaManager};
 use crate::setup::inspect_providers;
 use crate::storage::{Storage, UsageStats};
@@ -48,6 +50,10 @@ enum BgMsg {
     Exec {
         run_id: u64,
         event: ExecEvent,
+    },
+    PermissionRequest {
+        run_id: u64,
+        request: ToolPermissionRequest,
     },
 }
 
@@ -480,6 +486,22 @@ fn handle_bg_msg(
             app.setup_wizard.refresh_router_candidates(&models);
             app.discovered_models = models;
         }
+        BgMsg::PermissionRequest { run_id, request } => {
+            if run_id != app.current_run_id {
+                let _ = request.reply.send(PermissionDecision::Deny);
+                return;
+            }
+            let tool_key = format!("{}:{}", request.provider, request.tool_name);
+            if app.allowed_session_tools.contains(&tool_key) {
+                let _ = request.reply.send(PermissionDecision::AllowSession);
+                return;
+            }
+            app.status_message = format!(
+                "Permission requested for {} ({}) — y: allow, a: session, n: deny",
+                request.tool_name, request.provider
+            );
+            app.pending_permission = Some(request);
+        }
         BgMsg::PlanReady {
             run_id,
             user_prompt,
@@ -661,7 +683,7 @@ fn handle_mouse(app: &mut AppState, mouse: MouseEvent, storage: &Storage) {
 
     match mouse.kind {
         MouseEventKind::Down(MouseButton::Left) => {
-            if app.setup_wizard.open {
+            if app.setup_wizard.open || app.pending_permission.is_some() {
                 return;
             }
             if app.config_editor.open {
@@ -1001,6 +1023,33 @@ fn handle_key(
     }
     if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
         app.should_quit = true;
+        return;
+    }
+
+    if app.pending_permission.is_some() {
+        match key.code {
+            KeyCode::Char('y') | KeyCode::Enter => {
+                if let Some(req) = app.pending_permission.take() {
+                    app.status_message = format!("Allowed {}", req.tool_name);
+                    let _ = req.reply.send(PermissionDecision::AllowOnce);
+                }
+            }
+            KeyCode::Char('a') => {
+                if let Some(req) = app.pending_permission.take() {
+                    let key = format!("{}:{}", req.provider, req.tool_name);
+                    app.allowed_session_tools.insert(key);
+                    app.status_message = format!("Allowed {} for this session", req.tool_name);
+                    let _ = req.reply.send(PermissionDecision::AllowSession);
+                }
+            }
+            KeyCode::Char('n') | KeyCode::Esc => {
+                if let Some(req) = app.pending_permission.take() {
+                    app.status_message = format!("Denied {}", req.tool_name);
+                    let _ = req.reply.send(PermissionDecision::Deny);
+                }
+            }
+            _ => {}
+        }
         return;
     }
 
@@ -2405,7 +2454,15 @@ fn dispatch_execution(
             }
         });
 
-        let exec = Executor::new(cfg, st, reg, qm);
+        let (ptx, mut prx) = mpsc::unbounded_channel();
+        let perm_fwd_tx = tx.clone();
+        let perm_fwd = tokio::spawn(async move {
+            while let Some(request) = prx.recv().await {
+                let _ = perm_fwd_tx.send(BgMsg::PermissionRequest { run_id, request });
+            }
+        });
+
+        let exec = Executor::new(cfg, st, reg, qm).with_permission_tx(Some(ptx));
         if let Err(e) = exec
             .execute_decision(decision, &sid, &user_prompt, mode, ws, &changed, &quotas, etx)
             .await
@@ -2415,7 +2472,9 @@ fn dispatch_execution(
                 event: ExecEvent::Error(e.to_string()),
             });
         }
+        drop(exec);
         let _ = fwd.await;
+        let _ = perm_fwd.await;
     });
     app.active_abort = Some(handle.abort_handle());
 }

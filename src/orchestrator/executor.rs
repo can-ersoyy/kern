@@ -10,7 +10,9 @@ use crate::config::{Config, EffortLevel, ModelTarget, PermissionMode};
 use crate::git::capture_git_snapshot;
 use crate::orchestrator::context::{prepare_handoff_prompt, prepare_prompt_for_provider};
 use crate::orchestrator::router::{RouteDecision, Subtask};
-use crate::providers::{ProviderRegistry, ProviderRequest, StreamEvent, TurnOutcome};
+use crate::providers::{
+    PermissionTx, ProviderRegistry, ProviderRequest, StreamEvent, TurnOutcome,
+};
 use crate::quota::{ProviderQuotaStatus, QuotaManager};
 use crate::storage::{Storage, UsageStats};
 
@@ -58,6 +60,7 @@ pub struct Executor {
     storage: Storage,
     registry: Arc<ProviderRegistry>,
     quota: Arc<QuotaManager>,
+    permission_tx: Option<PermissionTx>,
 }
 
 impl Executor {
@@ -72,6 +75,34 @@ impl Executor {
             storage,
             registry,
             quota,
+            permission_tx: None,
+        }
+    }
+
+    pub fn with_permission_tx(mut self, permission_tx: Option<PermissionTx>) -> Self {
+        self.permission_tx = permission_tx;
+        self
+    }
+
+    fn make_request(
+        &self,
+        prompt: String,
+        model: String,
+        effort: EffortLevel,
+        permission_mode: PermissionMode,
+        workspace: PathBuf,
+        native_session_id: Option<String>,
+    ) -> ProviderRequest {
+        ProviderRequest {
+            prompt,
+            model,
+            effort,
+            permission_mode,
+            workspace,
+            native_session_id,
+            allowed_tools: self.config.allowed_tools.clone(),
+            sandbox: self.config.sandbox,
+            permission_tx: self.permission_tx.clone(),
         }
     }
 
@@ -237,14 +268,14 @@ impl Executor {
             });
 
             let used_native_resume = prepared.native_session_id.is_some();
-            let req = ProviderRequest {
-                prompt: prepared.prompt,
-                model: target.model.clone(),
-                effort: target.effort,
+            let req = self.make_request(
+                prepared.prompt,
+                target.model.clone(),
+                target.effort,
                 permission_mode,
-                workspace: workspace.clone(),
-                native_session_id: prepared.native_session_id,
-            };
+                workspace.clone(),
+                prepared.native_session_id,
+            );
 
             let mut outcome = adapter.run_turn(&worker_id, req, stx).await;
             let _ = fwd_handle.await;
@@ -274,14 +305,14 @@ impl Executor {
                         let _ = fwd_tx2.send(ExecEvent::Stream(ev));
                     }
                 });
-                let retry_req = ProviderRequest {
-                    prompt: handoff.prompt,
-                    model: target.model.clone(),
-                    effort: target.effort,
+                let retry_req = self.make_request(
+                    handoff.prompt,
+                    target.model.clone(),
+                    target.effort,
                     permission_mode,
-                    workspace: workspace.clone(),
-                    native_session_id: None,
-                };
+                    workspace.clone(),
+                    None,
+                );
                 outcome = adapter.run_turn(&worker_id, retry_req, stx2).await;
                 let _ = fwd_handle2.await;
             }
@@ -555,6 +586,9 @@ impl Executor {
                             permission_mode: PermissionMode::Ask,
                             workspace: ws,
                             native_session_id: None,
+                            allowed_tools: Vec::new(),
+                            sandbox: false,
+                            permission_tx: None,
                         };
                         let out = adapter
                             .run_turn(&st.id, req, stx)
@@ -711,14 +745,14 @@ impl Executor {
             permission_mode
         };
 
-        let req = ProviderRequest {
-            prompt: prepared.prompt,
-            model: st.model.clone(),
-            effort: st.effort,
-            permission_mode: eff_mode,
-            workspace: workspace.to_path_buf(),
-            native_session_id: None,
-        };
+        let req = self.make_request(
+            prepared.prompt,
+            st.model.clone(),
+            st.effort,
+            eff_mode,
+            workspace.to_path_buf(),
+            None,
+        );
 
         let out = adapter
             .run_turn(&st.id, req, stx)
@@ -828,6 +862,9 @@ impl Executor {
                     permission_mode: PermissionMode::Ask,
                     workspace: ws,
                     native_session_id: None,
+                    allowed_tools: Vec::new(),
+                    sandbox: false,
+                    permission_tx: None,
                 };
                 let out = adapter
                     .run_turn(&worker_id, req, stx)
@@ -920,14 +957,14 @@ impl Executor {
                             let _ = fwd.send(ExecEvent::Stream(ev));
                         }
                     });
-                    let req = ProviderRequest {
-                        prompt: synth_prompt,
-                        model: synth.model.clone(),
-                        effort: EffortLevel::Low,
-                        permission_mode: PermissionMode::Ask,
-                        workspace: workspace.clone(),
-                        native_session_id: None,
-                    };
+                    let req = self.make_request(
+                        synth_prompt,
+                        synth.model.clone(),
+                        EffortLevel::Low,
+                        PermissionMode::Ask,
+                        workspace.clone(),
+                        None,
+                    );
                     if let Ok(out) = adapter.run_turn(&wid, req, stx).await {
                         let _ = fwd_handle.await;
                         total_usage.add_assign(&out.usage);
@@ -1047,14 +1084,14 @@ impl Executor {
         let build_out = build_adapter
             .run_turn(
                 &build_wid,
-                ProviderRequest {
-                    prompt: prepared.prompt,
-                    model: builder.model.clone(),
-                    effort: builder.effort,
+                self.make_request(
+                    prepared.prompt,
+                    builder.model.clone(),
+                    builder.effort,
                     permission_mode,
-                    workspace: workspace.clone(),
-                    native_session_id: prepared.native_session_id,
-                },
+                    workspace.clone(),
+                    prepared.native_session_id,
+                ),
                 stx,
             )
             .await?;
@@ -1139,14 +1176,14 @@ impl Executor {
             let rev_out = rev_adapter
                 .run_turn(
                     &rev_wid,
-                    ProviderRequest {
-                        prompt: review_prompt,
-                        model: reviewer.model.clone(),
-                        effort: EffortLevel::Medium,
-                        permission_mode: PermissionMode::Ask,
-                        workspace: workspace.clone(),
-                        native_session_id: None,
-                    },
+                    self.make_request(
+                        review_prompt,
+                        reviewer.model.clone(),
+                        EffortLevel::Medium,
+                        PermissionMode::Ask,
+                        workspace.clone(),
+                        None,
+                    ),
                     stx2,
                 )
                 .await

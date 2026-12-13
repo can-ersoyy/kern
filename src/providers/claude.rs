@@ -3,15 +3,15 @@ use std::time::Instant;
 
 use anyhow::{Context, Result};
 use async_trait::async_trait;
-use serde_json::Value;
-use tokio::io::{AsyncBufReadExt, BufReader};
+use serde_json::{json, Value};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 
 use crate::config::PermissionMode;
 use crate::providers::{
-    extract_json_object, looks_like_rate_limit, LiveQuotaProbe, ProviderAdapter, ProviderRequest,
-    StreamEvent, TurnOutcome,
+    extract_json_object, looks_like_rate_limit, LiveQuotaProbe, PermissionDecision,
+    ProviderAdapter, ProviderRequest, StreamEvent, ToolPermissionRequest, TurnOutcome,
 };
 use crate::setup::find_in_path;
 use crate::storage::UsageStats;
@@ -200,6 +200,9 @@ impl ProviderAdapter for ClaudeAdapter {
         req: ProviderRequest,
         tx: mpsc::UnboundedSender<StreamEvent>,
     ) -> Result<TurnOutcome> {
+        let interactive_perms =
+            req.permission_mode == PermissionMode::Code && req.permission_tx.is_some();
+
         let start = Instant::now();
         let mut cmd = Command::new(&self.binary);
         cmd.current_dir(&req.workspace)
@@ -213,38 +216,74 @@ impl ProviderAdapter for ClaudeAdapter {
             .arg("--effort")
             .arg(req.effort.cli_effort_arg());
 
-        match req.permission_mode {
-            PermissionMode::Ask => {
-                cmd.arg("--permission-mode").arg("plan");
+        if interactive_perms {
+            cmd.arg("--input-format")
+                .arg("stream-json")
+                .arg("--permission-mode")
+                .arg("acceptEdits")
+                .arg("--permission-prompts")
+                .arg("host");
+        } else {
+            match req.permission_mode {
+                PermissionMode::Ask => {
+                    cmd.arg("--permission-mode").arg("plan");
+                }
+                PermissionMode::Code => {
+                    cmd.arg("--permission-mode").arg("auto");
+                }
+                PermissionMode::Yolo => {
+                    cmd.arg("--permission-mode")
+                        .arg("bypassPermissions")
+                        .arg("--dangerously-skip-permissions");
+                }
             }
-            PermissionMode::Code => {
-                cmd.arg("--permission-mode")
-                    .arg("acceptEdits")
-                    .arg("--permission-prompts")
-                    .arg("none");
-            }
-            PermissionMode::Yolo => {
-                cmd.arg("--permission-mode")
-                    .arg("bypassPermissions")
-                    .arg("--dangerously-skip-permissions");
-            }
+        }
+
+        if !req.allowed_tools.is_empty() {
+            cmd.arg("--allowed-tools").args(&req.allowed_tools);
         }
 
         if let Some(ref sid) = req.native_session_id {
             cmd.arg("--resume").arg(sid);
         }
 
-        cmd.arg(&req.prompt)
-            .kill_on_drop(true)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
+        if interactive_perms {
+            cmd.kill_on_drop(true)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+        } else {
+            cmd.arg(&req.prompt)
+                .kill_on_drop(true)
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+        }
 
         let mut child = cmd
             .spawn()
             .with_context(|| format!("Failed to spawn {}", self.binary))?;
+        let mut child_stdin = if interactive_perms {
+            child.stdin.take()
+        } else {
+            None
+        };
         let stdout = child.stdout.take().context("Missing claude stdout")?;
         let stderr = child.stderr.take().context("Missing claude stderr")?;
+
+        if let Some(ref mut stdin) = child_stdin {
+            let user_msg = json!({
+                "type": "user",
+                "message": {
+                    "role": "user",
+                    "content": req.prompt,
+                }
+            });
+            let mut line = user_msg.to_string();
+            line.push('\n');
+            stdin.write_all(line.as_bytes()).await?;
+            stdin.flush().await?;
+        }
 
         let stderr_handle = tokio::spawn(async move {
             let mut reader = BufReader::new(stderr).lines();
@@ -259,8 +298,47 @@ impl ProviderAdapter for ClaudeAdapter {
         let mut outcome = TurnOutcome::default();
         let mut reader = BufReader::new(stdout).lines();
         while let Ok(Some(line)) = reader.next_line().await {
+            if interactive_perms {
+                if let Some((request_id, tool_name, raw_input, summary)) =
+                    parse_claude_control_request(&line)
+                {
+                    let decision = if let Some(ref ptx) = req.permission_tx {
+                        let (rtx, rrx) = oneshot::channel();
+                        let _ = ptx.send(ToolPermissionRequest {
+                            provider: "claude".to_string(),
+                            tool_name,
+                            input_summary: summary,
+                            reply: rtx,
+                        });
+                        rrx.await.unwrap_or(PermissionDecision::Deny)
+                    } else {
+                        PermissionDecision::Deny
+                    };
+                    if let Some(ref mut stdin) = child_stdin {
+                        let resp_line = format_claude_control_response(
+                            &request_id,
+                            decision,
+                            &raw_input,
+                        );
+                        let _ = stdin.write_all(resp_line.as_bytes()).await;
+                        let _ = stdin.flush().await;
+                    }
+                    continue;
+                }
+            }
+
+            let is_result = serde_json::from_str::<Value>(&line)
+                .ok()
+                .and_then(|v| v.get("type").and_then(|t| t.as_str()).map(|s| s == "result"))
+                .unwrap_or(false);
+
             for ev in parse_claude_stream_line(&line, worker_id, &mut outcome) {
                 let _ = tx.send(ev);
+            }
+
+            if is_result {
+                // Close stdin so bidirectional stream-json exits cleanly after the turn completes.
+                child_stdin.take();
             }
         }
 
@@ -353,6 +431,64 @@ impl ProviderAdapter for ClaudeAdapter {
     }
 }
 
+pub fn parse_claude_control_request(line: &str) -> Option<(String, String, Value, String)> {
+    let v: Value = serde_json::from_str(line).ok()?;
+    if v.get("type").and_then(|t| t.as_str()) != Some("control_request") {
+        return None;
+    }
+    let request_id = v.get("request_id").and_then(|s| s.as_str())?.to_string();
+    let req = v.get("request")?;
+    if req.get("subtype").and_then(|s| s.as_str()) != Some("can_use_tool") {
+        return None;
+    }
+    let tool_name = req
+        .get("tool_name")
+        .and_then(|s| s.as_str())
+        .unwrap_or("tool")
+        .to_string();
+    let raw_input = req.get("input").cloned().unwrap_or_else(|| json!({}));
+    let summary = if let Some(cmd) = raw_input.get("command").and_then(|s| s.as_str()) {
+        cmd.to_string()
+    } else if let Some(path) = raw_input
+        .get("file_path")
+        .or_else(|| raw_input.get("path"))
+        .and_then(|s| s.as_str())
+    {
+        path.to_string()
+    } else {
+        serde_json::to_string_pretty(&raw_input).unwrap_or_else(|_| raw_input.to_string())
+    };
+    Some((request_id, tool_name, raw_input, summary))
+}
+
+pub fn format_claude_control_response(
+    request_id: &str,
+    decision: PermissionDecision,
+    raw_input: &Value,
+) -> String {
+    let inner = match decision {
+        PermissionDecision::AllowOnce | PermissionDecision::AllowSession => json!({
+            "behavior": "allow",
+            "updatedInput": raw_input,
+        }),
+        PermissionDecision::Deny => json!({
+            "behavior": "deny",
+            "message": "Denied by user in kern",
+        }),
+    };
+    let resp = json!({
+        "type": "control_response",
+        "response": {
+            "subtype": "success",
+            "request_id": request_id,
+            "response": inner,
+        }
+    });
+    let mut s = resp.to_string();
+    s.push('\n');
+    s
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -375,5 +511,24 @@ mod tests {
         assert!((outcome.usage.cost_usd - 0.0042).abs() < 1e-6);
         assert_eq!(outcome.usage.input_tokens, 300);
         assert_eq!(outcome.usage.cache_read_tokens, 100);
+    }
+
+    #[test]
+    fn parses_and_formats_claude_control_permission_exchange() {
+        let line = r#"{"type":"control_request","request_id":"req-1","request":{"subtype":"can_use_tool","tool_name":"Bash","input":{"command":"cargo test"}}}"#;
+        let (rid, tool, raw, summary) = parse_claude_control_request(line).unwrap();
+        assert_eq!(rid, "req-1");
+        assert_eq!(tool, "Bash");
+        assert_eq!(summary, "cargo test");
+
+        let allow = format_claude_control_response(&rid, PermissionDecision::AllowOnce, &raw);
+        let parsed: Value = serde_json::from_str(allow.trim()).unwrap();
+        assert_eq!(parsed["type"], "control_response");
+        assert_eq!(parsed["response"]["request_id"], "req-1");
+        assert_eq!(parsed["response"]["response"]["behavior"], "allow");
+        assert_eq!(
+            parsed["response"]["response"]["updatedInput"]["command"],
+            "cargo test"
+        );
     }
 }

@@ -19,11 +19,12 @@ use crate::storage::UsageStats;
 
 pub struct OpenCodeAdapter {
     binary: String,
+    server_url: Option<String>,
 }
 
 impl OpenCodeAdapter {
-    pub fn new(binary: String) -> Self {
-        Self { binary }
+    pub fn new(binary: String, server_url: Option<String>) -> Self {
+        Self { binary, server_url }
     }
 }
 
@@ -231,6 +232,10 @@ impl ProviderAdapter for OpenCodeAdapter {
             PermissionMode::Code | PermissionMode::Yolo => {
                 cmd.arg("--auto");
             }
+        }
+
+        if let Some(ref url) = self.server_url {
+            cmd.arg("--server").arg(url);
         }
 
         if let Some(ref sid) = req.native_session_id {
