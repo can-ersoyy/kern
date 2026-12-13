@@ -24,7 +24,7 @@ use ratatui::Terminal;
 use tokio::sync::mpsc;
 
 use crate::config::{Config, EffortLevel, ModelTarget, PermissionMode, RoutingMode};
-use crate::git::{capture_git_snapshot, GitSnapshot};
+use crate::git::{capture_git_snapshot, list_workspace_files, GitSnapshot};
 use crate::orchestrator::executor::{ExecEvent, Executor};
 use crate::orchestrator::router::{RouteDecision, Router};
 use crate::providers::{
@@ -41,6 +41,7 @@ use crate::tui::state::{
 enum BgMsg {
     Quotas(Vec<ProviderQuotaStatus>),
     Git(GitSnapshot),
+    WorkspaceFiles(Vec<String>),
     DiscoveredModels(Vec<ModelTarget>),
     PlanReady {
         run_id: u64,
@@ -218,9 +219,15 @@ fn spawn_refresh(
         let snap = quota.snapshot().await;
         let _ = tx_q.send(BgMsg::Quotas(snap));
     });
+    let ws_files = workspace.clone();
+    let tx_files = bg_tx.clone();
     tokio::spawn(async move {
         let git = capture_git_snapshot(&workspace).await;
         let _ = bg_tx.send(BgMsg::Git(git));
+    });
+    tokio::spawn(async move {
+        let files = list_workspace_files(&ws_files, 2000).await;
+        let _ = tx_files.send(BgMsg::WorkspaceFiles(files));
     });
 }
 
@@ -487,6 +494,9 @@ fn handle_bg_msg(
         }
         BgMsg::Git(g) => {
             app.git = g;
+        }
+        BgMsg::WorkspaceFiles(files) => {
+            app.workspace_files = files;
         }
         BgMsg::DiscoveredModels(models) => {
             app.setup_wizard.refresh_router_candidates(&models);
@@ -1473,6 +1483,11 @@ fn handle_key(
     }
 
     if key.code == KeyCode::Tab {
+        if app.focus == FocusPane::Center && app.autocomplete.is_some() {
+            app.accept_autocomplete();
+            app.refresh_autocomplete();
+            return;
+        }
         app.confirm_delete_session_id = None;
         let mut next = app.focus.next();
         for _ in 0..3 {
@@ -1541,7 +1556,43 @@ fn handle_key(
         },
         FocusPane::Right => handle_diff_key(app, key, quota, bg_tx),
         FocusPane::Center => {
-            if !edit_prompt(app, key) && key.code == KeyCode::Enter {
+            if let Some(ref mut ac) = app.autocomplete {
+                match key.code {
+                    KeyCode::Esc => {
+                        app.autocomplete = None;
+                        return;
+                    }
+                    KeyCode::Up => {
+                        ac.selected_idx = ac.selected_idx.saturating_sub(1);
+                        return;
+                    }
+                    KeyCode::Down => {
+                        if ac.selected_idx + 1 < ac.items.len() {
+                            ac.selected_idx += 1;
+                        }
+                        return;
+                    }
+                    KeyCode::Enter => {
+                        let exact_slash = ac.kind
+                            == crate::tui::state::AutocompleteKind::SlashCommand
+                            && ac
+                                .items
+                                .get(ac.selected_idx)
+                                .is_some_and(|i| i.label == app.input.text().trim());
+                        if !exact_slash {
+                            app.accept_autocomplete();
+                            app.refresh_autocomplete();
+                            return;
+                        }
+                        app.autocomplete = None;
+                    }
+                    _ => {}
+                }
+            }
+            if edit_prompt(app, key) {
+                app.refresh_autocomplete();
+            } else if key.code == KeyCode::Enter {
+                app.autocomplete = None;
                 send_prompt(app, storage, registry, quota, bg_tx);
             }
         }

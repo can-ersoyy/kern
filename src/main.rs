@@ -74,6 +74,9 @@ enum Commands {
         /// Resume an existing kern session by ID prefix, title, or "last"
         #[arg(short, long)]
         resume: Option<String>,
+        /// Shorthand for --resume last (continues the most recent session)
+        #[arg(short = 'c', long = "continue")]
+        continue_last: bool,
     },
     /// Resume a saved kern session in the TUI (by ID prefix, title, or latest)
     Resume {
@@ -109,7 +112,9 @@ async fn main() -> Result<()> {
             mode,
             effort,
             resume,
+            continue_last,
         }) => {
+            let effective_resume = resume.or_else(|| continue_last.then(|| "last".to_string()));
             cmd_run(
                 &workspace,
                 prompt,
@@ -119,7 +124,7 @@ async fn main() -> Result<()> {
                 cli.routing,
                 cli.single,
                 cli.tier,
-                resume,
+                effective_resume,
             )
             .await
         }

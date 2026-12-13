@@ -9,7 +9,7 @@ use crate::git::{DiffLineKind, FileStatus};
 use crate::orchestrator::executor::WorkerState;
 use crate::orchestrator::router::RouteDecision;
 use crate::setup::format_setup_guide;
-use crate::tui::state::{AppState, ChatEntryKind, DividerDrag, FocusPane};
+use crate::tui::state::{AppState, AutocompleteKind, ChatEntryKind, DividerDrag, FocusPane};
 
 pub fn render(frame: &mut Frame, app: &mut AppState) {
     let root = Layout::default()
@@ -780,11 +780,84 @@ fn render_center_pane(frame: &mut Frame, area: Rect, app: &mut AppState) {
         || app.pending_plan.is_some()
         || app.diff_zoomed;
     if focused && !modal_open {
+        if let Some(ref ac) = app.autocomplete {
+            render_autocomplete_popup(frame, chunks[2], ac);
+        }
         let cx = (chunks[2].x + 1 + cursor_col as u16).min(chunks[2].right().saturating_sub(2));
         let cy = (chunks[2].y + 1 + (cursor_row - input_scroll) as u16)
             .min(chunks[2].bottom().saturating_sub(2));
         frame.set_cursor_position((cx, cy));
     }
+}
+
+fn render_autocomplete_popup(
+    frame: &mut Frame,
+    input_area: Rect,
+    ac: &crate::tui::state::AutocompleteState,
+) {
+    if ac.items.is_empty() || input_area.y < 3 || input_area.width < 20 {
+        return;
+    }
+    let height = (ac.items.len() as u16 + 2).min(input_area.y);
+    let popup = Rect {
+        x: input_area.x,
+        y: input_area.y.saturating_sub(height),
+        width: input_area.width,
+        height,
+    };
+    frame.render_widget(Clear, popup);
+
+    let title = match ac.kind {
+        AutocompleteKind::SlashCommand => " Commands (↑/↓ | Tab/Enter: insert | Esc: close) ",
+        AutocompleteKind::FileMention => " Workspace Files (↑/↓ | Tab/Enter: insert | Esc: close) ",
+    };
+    let inner_w = popup.width.saturating_sub(2) as usize;
+    let items: Vec<ListItem> = ac
+        .items
+        .iter()
+        .enumerate()
+        .map(|(i, item)| {
+            let selected = i == ac.selected_idx;
+            let bg = if selected {
+                Style::default()
+                    .bg(Color::Rgb(40, 48, 66))
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                Style::default()
+            };
+            let prefix = if selected { "▶ " } else { "  " };
+            if item.description.is_empty() {
+                ListItem::new(Line::from(vec![
+                    Span::styled(prefix, bg.fg(Color::Cyan)),
+                    Span::styled(
+                        truncate_str(&item.label, inner_w.saturating_sub(2)),
+                        bg.fg(if selected { Color::White } else { Color::Green }),
+                    ),
+                ]))
+            } else {
+                let cmd_col = format!("{:<12} ", item.label);
+                let desc_budget = inner_w.saturating_sub(2 + cmd_col.len());
+                ListItem::new(Line::from(vec![
+                    Span::styled(prefix, bg.fg(Color::Cyan)),
+                    Span::styled(cmd_col, bg.fg(Color::Yellow)),
+                    Span::styled(
+                        truncate_str(&item.description, desc_budget),
+                        bg.fg(if selected { Color::White } else { Color::Gray }),
+                    ),
+                ]))
+            }
+        })
+        .collect();
+
+    frame.render_widget(
+        List::new(items).block(
+            Block::default()
+                .title(title)
+                .borders(Borders::ALL)
+                .border_style(Style::default().fg(Color::Cyan)),
+        ),
+        popup,
+    );
 }
 
 fn render_right_pane(frame: &mut Frame, area: Rect, app: &mut AppState) {

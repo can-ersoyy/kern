@@ -22,6 +22,18 @@ impl InputBuffer {
         &self.text
     }
 
+    pub fn cursor(&self) -> usize {
+        self.cursor
+    }
+
+    pub fn replace_range(&mut self, start: usize, end: usize, replacement: &str) {
+        let s = start.min(self.text.len());
+        let e = end.min(self.text.len()).max(s);
+        self.text.replace_range(s..e, replacement);
+        self.cursor = s + replacement.len();
+        self.goal_col = None;
+    }
+
     pub fn is_empty(&self) -> bool {
         self.text.is_empty()
     }

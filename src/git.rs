@@ -545,7 +545,6 @@ pub async fn remove_worktree(workspace: &Path, wt_path: &Path) {
 }
 
 /// Lists workspace files respecting `.gitignore` (falls back to shallow directory scan).
-#[allow(dead_code)]
 pub async fn list_workspace_files(workspace: &Path, limit: usize) -> Vec<String> {
     let out = Command::new("git")
         .current_dir(workspace)

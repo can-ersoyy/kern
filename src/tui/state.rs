@@ -247,6 +247,56 @@ impl ModePickerState {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AutocompleteKind {
+    SlashCommand,
+    FileMention,
+}
+
+#[derive(Debug, Clone)]
+pub struct AutocompleteItem {
+    pub label: String,
+    pub description: String,
+    pub insert: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct AutocompleteState {
+    pub kind: AutocompleteKind,
+    pub token_start: usize,
+    pub token_end: usize,
+    pub items: Vec<AutocompleteItem>,
+    pub selected_idx: usize,
+}
+
+const SLASH_COMMANDS: &[(&str, &str)] = &[
+    ("/multi", "Switch to MULTI specialist + quota routing"),
+    ("/council", "Switch to COUNCIL parallel multi-CLI + synthesis"),
+    ("/pipeline", "Switch to PIPELINE build -> cross-provider review"),
+    ("/single", "Switch to SINGLE-CLI wrapper (/single cli[:model])"),
+    ("/tier", "Set or inspect model tier (/tier cheap|mid|expensive|off)"),
+    ("/cheap", "Switch to cheap model tier"),
+    ("/mid", "Switch to mid model tier"),
+    ("/expensive", "Switch to expensive model tier"),
+    ("/mode", "Open Mode/Tier picker or set perms (/mode ask|code|yolo)"),
+    ("/use", "Manual override for next turns (/use cli[:model] | auto)"),
+    ("/effort", "Force effort level (/effort low|medium|high|deep|auto)"),
+    ("/compact", "Summarize session history into a compact checkpoint"),
+    ("/config", "Open live config.toml editor (F8)"),
+    ("/diff", "Open zoomed Git Diff viewer (F7)"),
+    ("/new", "Start a new session (/new [title])"),
+    ("/resume", "Resume a saved session (/resume <id|title>)"),
+    ("/delete", "Delete the active session"),
+    ("/copy", "Copy latest assistant reply to clipboard"),
+    ("/refresh", "Refresh provider quotas, models, and git status"),
+    ("/mouse", "Toggle mouse capture vs free terminal text selection (F3)"),
+    ("/setup", "Open the 3-step CLI setup wizard"),
+    ("/clear", "Clear visible chat stream"),
+    ("/stop", "Stop active execution immediately (Esc)"),
+    ("/help", "Show usage guide and shortcuts"),
+    ("/quit", "Exit kern"),
+];
+
 #[derive(Debug, Clone, Default)]
 pub struct ConfigEditorState {
     pub open: bool,
@@ -338,6 +388,8 @@ pub struct AppState {
     pub mode_picker: ModePickerState,
     pub config_editor: ConfigEditorState,
     pub git: GitSnapshot,
+    pub workspace_files: Vec<String>,
+    pub autocomplete: Option<AutocompleteState>,
     pub entries: Vec<ChatEntry>,
     pub live_streams: Vec<LiveWorkerStream>,
     pub live_stream_index: HashMap<String, usize>,
@@ -469,6 +521,8 @@ impl AppState {
             mode_picker,
             config_editor: ConfigEditorState::default(),
             git: GitSnapshot::default(),
+            workspace_files: Vec::new(),
+            autocomplete: None,
             entries,
             live_streams: Vec::new(),
             live_stream_index: HashMap::new(),
@@ -596,6 +650,101 @@ impl AppState {
         self.diff_selected_file = Some(prev);
         self.diff_scroll = 0;
         self.diff_hscroll = 0;
+    }
+
+    /// Recomputes live `/` slash-command or `@file` autocomplete suggestions at the cursor.
+    pub fn refresh_autocomplete(&mut self) {
+        let text = self.input.text();
+        let cursor = self.input.cursor().min(text.len());
+        let before = &text[..cursor];
+
+        // 1. Slash command completion when typing a command at the start of the prompt
+        if before.starts_with('/') && !before.contains(char::is_whitespace) {
+            let query = before.to_ascii_lowercase();
+            let items: Vec<AutocompleteItem> = SLASH_COMMANDS
+                .iter()
+                .filter(|(cmd, _)| cmd.starts_with(&query) || cmd.contains(&query[1..]))
+                .take(8)
+                .map(|(cmd, desc)| AutocompleteItem {
+                    label: (*cmd).to_string(),
+                    description: (*desc).to_string(),
+                    insert: format!("{cmd} "),
+                })
+                .collect();
+            if items.is_empty() {
+                self.autocomplete = None;
+            } else {
+                let prev_sel = self
+                    .autocomplete
+                    .as_ref()
+                    .filter(|a| a.kind == AutocompleteKind::SlashCommand)
+                    .map_or(0, |a| a.selected_idx);
+                self.autocomplete = Some(AutocompleteState {
+                    kind: AutocompleteKind::SlashCommand,
+                    token_start: 0,
+                    token_end: cursor,
+                    selected_idx: prev_sel.min(items.len() - 1),
+                    items,
+                });
+            }
+            return;
+        }
+
+        // 2. `@file` fuzzy completion on the current whitespace-delimited token
+        let token_start = before
+            .rfind(char::is_whitespace)
+            .map_or(0, |i| i + 1);
+        let token = &before[token_start..];
+        if let Some(raw_q) = token.strip_prefix('@') {
+            let q = raw_q.to_ascii_lowercase();
+            let mut scored: Vec<(usize, &String)> = self
+                .workspace_files
+                .iter()
+                .filter_map(|path| fuzzy_file_score(path, &q).map(|s| (s, path)))
+                .collect();
+            scored.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.len().cmp(&b.1.len())));
+            let items: Vec<AutocompleteItem> = scored
+                .into_iter()
+                .take(8)
+                .map(|(_, path)| AutocompleteItem {
+                    label: format!("@{path}"),
+                    description: String::new(),
+                    insert: format!("@{path} "),
+                })
+                .collect();
+            if items.is_empty() {
+                self.autocomplete = None;
+            } else {
+                let prev_sel = self
+                    .autocomplete
+                    .as_ref()
+                    .filter(|a| a.kind == AutocompleteKind::FileMention)
+                    .map_or(0, |a| a.selected_idx);
+                self.autocomplete = Some(AutocompleteState {
+                    kind: AutocompleteKind::FileMention,
+                    token_start,
+                    token_end: cursor,
+                    selected_idx: prev_sel.min(items.len() - 1),
+                    items,
+                });
+            }
+            return;
+        }
+
+        self.autocomplete = None;
+    }
+
+    /// Applies the currently selected autocomplete suggestion into `self.input`.
+    pub fn accept_autocomplete(&mut self) -> bool {
+        let Some(ac) = self.autocomplete.take() else {
+            return false;
+        };
+        let Some(item) = ac.items.get(ac.selected_idx) else {
+            return false;
+        };
+        self.input
+            .replace_range(ac.token_start, ac.token_end, &item.insert);
+        true
     }
 
     pub fn upsert_worker(&mut self, update: WorkerUpdate) {
@@ -759,6 +908,34 @@ pub fn is_expensive_model(model: &str, effort: EffortLevel) -> bool {
         || m.contains("gpt-6")
 }
 
+fn fuzzy_file_score(path: &str, query: &str) -> Option<usize> {
+    if query.is_empty() {
+        return Some(0);
+    }
+    let lower = path.to_ascii_lowercase();
+    let basename = lower.rsplit('/').next().unwrap_or(&lower);
+    if basename.starts_with(query) {
+        return Some(1);
+    }
+    if basename.contains(query) {
+        return Some(2);
+    }
+    if lower.contains(query) {
+        return Some(3);
+    }
+    let mut qi = query.chars().peekable();
+    for c in lower.chars() {
+        if qi.peek() == Some(&c) {
+            qi.next();
+        }
+    }
+    if qi.peek().is_none() {
+        Some(4)
+    } else {
+        None
+    }
+}
+
 pub fn build_usage_guide(config: &Config, setup_infos: &[ProviderSetupInfo]) -> String {
     let installed: Vec<&str> = setup_infos
         .iter()
@@ -829,6 +1006,56 @@ pub fn build_usage_guide(config: &Config, setup_infos: &[ProviderSetupInfo]) -> 
            • Shift+Enter   New line (also Alt+Enter, Ctrl+J, or end the line with \\)\n\
            • /copy         Copy latest reply to clipboard  |  /compact  Summarize session history\n\
            • /setup        CLI install guide               |  /config   Edit config.toml live\n\
+           • @file / /cmd  Fuzzy file & command autocomplete (Tab/Enter to accept)\n\
            • Drag borders  Resize Left/Center/Right panes with the mouse"
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::setup::inspect_providers;
+    use crate::storage::Storage;
+
+    #[test]
+    fn autocomplete_matches_slash_commands_and_workspace_files() {
+        let db = Storage::open_in_memory().unwrap();
+        let cfg = Config::default();
+        let session = db
+            .create_session("Auto", "/tmp", PermissionMode::Code)
+            .unwrap();
+        let infos = inspect_providers(&cfg);
+        let mut app = AppState::new(
+            PathBuf::from("/tmp"),
+            cfg,
+            vec![session.clone()],
+            session,
+            vec![],
+            0.0,
+            infos,
+            false,
+        );
+        app.workspace_files = vec![
+            "src/main.rs".to_string(),
+            "src/tui/ui.rs".to_string(),
+            "Cargo.toml".to_string(),
+        ];
+
+        app.input.insert("/comp");
+        app.refresh_autocomplete();
+        let ac = app.autocomplete.as_ref().unwrap();
+        assert_eq!(ac.kind, AutocompleteKind::SlashCommand);
+        assert_eq!(ac.items[0].label, "/compact");
+        assert!(app.accept_autocomplete());
+        assert_eq!(app.input.text(), "/compact ");
+
+        app.input.clear();
+        app.input.insert("inspect @ui");
+        app.refresh_autocomplete();
+        let ac = app.autocomplete.as_ref().unwrap();
+        assert_eq!(ac.kind, AutocompleteKind::FileMention);
+        assert_eq!(ac.items[0].label, "@src/tui/ui.rs");
+        assert!(app.accept_autocomplete());
+        assert_eq!(app.input.text(), "inspect @src/tui/ui.rs ");
+    }
 }
