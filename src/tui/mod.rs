@@ -62,6 +62,7 @@ enum BgMsg {
         turn_count: usize,
         via: String,
     },
+    Status(String),
 }
 
 pub async fn run_tui(
@@ -501,6 +502,9 @@ fn handle_bg_msg(
         BgMsg::DiscoveredModels(models) => {
             app.setup_wizard.refresh_router_candidates(&models);
             app.discovered_models = models;
+        }
+        BgMsg::Status(msg) => {
+            app.status_message = msg;
         }
         BgMsg::Compacted {
             run_id,
@@ -1396,6 +1400,12 @@ fn handle_key(
         return;
     }
 
+    // Global shortcut: Ctrl+Y copies latest assistant reply (or open file diff in Right pane)
+    if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('y') {
+        copy_active_content(app, bg_tx);
+        return;
+    }
+
     // Global shortcut: F8 opens in-app config.toml editor
     if key.code == KeyCode::F(8) {
         app.config_editor = ConfigEditorState::open_from_config(&app.config);
@@ -2062,22 +2072,7 @@ fn handle_slash_command(
             };
         }
         "/copy" => {
-            let last_reply = app.entries.iter().rev().find_map(|e| match e.kind {
-                ChatEntryKind::Assistant { .. } => Some(e.text.clone()),
-                _ => None,
-            });
-            match last_reply {
-                Some(text) => {
-                    let len = text.len();
-                    app.status_message = format!("Copying {len} chars to clipboard...");
-                    tokio::task::spawn_blocking(move || {
-                        let _ = copy_to_clipboard(&text);
-                    });
-                }
-                None => {
-                    app.status_message = "No assistant reply to copy yet".to_string();
-                }
-            }
+            copy_active_content(app, bg_tx);
         }
         "/clear" => {
             app.entries.clear();
@@ -2665,6 +2660,46 @@ fn dispatch_execution(
         let _ = perm_fwd.await;
     });
     app.active_abort = Some(handle.abort_handle());
+}
+
+fn copy_active_content(app: &mut AppState, bg_tx: &mpsc::UnboundedSender<BgMsg>) {
+    let (label, text_opt) = if let (true, Some(idx)) = (
+        app.focus == FocusPane::Right || app.diff_zoomed,
+        app.diff_selected_file,
+    ) {
+        let diff_text = app.git.files.get(idx).map(|f| {
+            f.lines
+                .iter()
+                .map(|l| l.text.as_str())
+                .collect::<Vec<_>>()
+                .join("\n")
+        });
+        ("file diff", diff_text)
+    } else {
+        let last_reply = app.entries.iter().rev().find_map(|e| match e.kind {
+            ChatEntryKind::Assistant { .. } => Some(e.text.clone()),
+            _ => None,
+        });
+        ("reply", last_reply)
+    };
+
+    match text_opt {
+        Some(text) if !text.is_empty() => {
+            let len = text.len();
+            app.status_message = format!("Copying {label} ({len} chars)...");
+            let tx = bg_tx.clone();
+            tokio::task::spawn_blocking(move || {
+                let msg = match copy_to_clipboard(&text) {
+                    Ok(tool) => format!("Copied {label} ({len} chars) via {tool}"),
+                    Err(e) => format!("Copy failed: {e}"),
+                };
+                let _ = tx.send(BgMsg::Status(msg));
+            });
+        }
+        _ => {
+            app.status_message = format!("No {label} to copy yet (press F3 to drag-select text)");
+        }
+    }
 }
 
 fn copy_to_clipboard(text: &str) -> Result<&'static str> {

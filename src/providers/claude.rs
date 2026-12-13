@@ -221,8 +221,8 @@ impl ProviderAdapter for ClaudeAdapter {
                 .arg("stream-json")
                 .arg("--permission-mode")
                 .arg("acceptEdits")
-                .arg("--permission-prompts")
-                .arg("host");
+                .arg("--permission-prompt-tool")
+                .arg("stdio");
         } else {
             match req.permission_mode {
                 PermissionMode::Ask => {

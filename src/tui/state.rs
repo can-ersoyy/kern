@@ -538,7 +538,7 @@ impl AppState {
             current_run_id: 0,
             busy: false,
             status_message:
-                "F2: Mode/Tier | F4: Tier | F5/F6: Panes | F7: Diff | F8: Config | Shift+Tab: Perms"
+                "F2:Mode | F3:SelectText | Ctrl+Y:Copy | F4:Tier | F7:Diff | F8:Config | S-Tab:Perms"
                     .to_string(),
             input: InputBuffer::default(),
             prompt_history: Vec::new(),
