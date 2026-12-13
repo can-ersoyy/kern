@@ -1,5 +1,8 @@
+mod agents;
+mod app;
 mod config;
 mod git;
+#[cfg(feature = "gui")]
 mod gui;
 mod orchestrator;
 mod providers;
@@ -49,8 +52,8 @@ struct Cli {
     #[arg(long, global = true)]
     tier: Option<String>,
 
-    /// Launch the terminal UI instead of the native GPUI desktop window
-    #[arg(long, global = true)]
+    /// Accepted for compatibility; the terminal UI is what runs without a subcommand
+    #[arg(long, global = true, hide = true)]
     tui: bool,
 
     #[command(subcommand)]
@@ -88,6 +91,11 @@ enum Commands {
         /// Optional session ID prefix or title substring (defaults to latest)
         query: Option<String>,
     },
+    /// Open the desktop window
+    Gui {
+        /// Session ID prefix or title to resume (defaults to this workspace's latest)
+        query: Option<String>,
+    },
     /// Show live provider quotas, today's usage/cost, and active cooldowns
     Limits,
     /// List saved kern sessions
@@ -99,7 +107,7 @@ fn main() -> Result<()> {
     let workspace = cli
         .workspace
         .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
-    let rt = Arc::new(tokio::runtime::Runtime::new()?);
+    let rt = tokio::runtime::Runtime::new()?;
 
     match cli.command {
         Some(Commands::Init) => rt.block_on(cmd_init(&workspace)),
@@ -133,48 +141,94 @@ fn main() -> Result<()> {
             ))
         }
         Some(Commands::Resume { query }) => {
-            let (mut cfg, existed) = Config::load(&workspace)?;
-            apply_tier(&mut cfg, cli.tier);
-            if let Some(rm) = cli.routing {
-                cfg.routing_mode = rm;
+            let ui = Launch::new(&workspace, cli.tier, cli.routing, cli.single)?;
+            let resume = Some(query.unwrap_or_else(|| "last".to_string()));
+            rt.block_on(tui::run_tui(
+                workspace,
+                ui.config,
+                ui.first_run,
+                resume,
+                ui.storage,
+                ui.registry,
+                ui.quota,
+            ))
+        }
+        Some(Commands::Gui { query }) => {
+            #[cfg(feature = "gui")]
+            {
+                let ui = Launch::new(&workspace, cli.tier, cli.routing, cli.single)?;
+                // The window owns this thread; background turns still need the runtime.
+                let _runtime = rt.enter();
+                gui::run(
+                    workspace,
+                    ui.config,
+                    ui.first_run,
+                    query,
+                    ui.storage,
+                    ui.registry,
+                    ui.quota,
+                )
             }
-            if let Some(ref spec) = cli.single {
-                cfg.routing_mode = RoutingMode::Single;
-                cfg.single_target = cfg.parse_target_spec(spec, EffortLevel::Medium);
-            }
-            let db = Storage::open(&Config::default_db_path()?)?;
-            let registry = Arc::new(ProviderRegistry::from_config(&cfg));
-            let quota = Arc::new(QuotaManager::new(cfg.clone(), db.clone(), registry.clone()));
-            let resume_q = Some(query.unwrap_or_else(|| "last".to_string()));
-            if cli.tui {
-                rt.block_on(tui::run_tui(
-                    workspace, cfg, !existed, resume_q, db, registry, quota,
-                ))
-            } else {
-                gui::run_gui(rt, workspace, cfg, resume_q, db, registry, quota)
+            #[cfg(not(feature = "gui"))]
+            {
+                let _ = query;
+                anyhow::bail!("This build has no desktop window; rebuild with `--features gui`")
             }
         }
         None => {
-            let (mut cfg, existed) = Config::load(&workspace)?;
-            apply_tier(&mut cfg, cli.tier);
-            if let Some(rm) = cli.routing {
-                cfg.routing_mode = rm;
-            }
-            if let Some(ref spec) = cli.single {
-                cfg.routing_mode = RoutingMode::Single;
-                cfg.single_target = cfg.parse_target_spec(spec, EffortLevel::Medium);
-            }
-            let db = Storage::open(&Config::default_db_path()?)?;
-            let registry = Arc::new(ProviderRegistry::from_config(&cfg));
-            let quota = Arc::new(QuotaManager::new(cfg.clone(), db.clone(), registry.clone()));
-            if cli.tui {
-                rt.block_on(tui::run_tui(
-                    workspace, cfg, !existed, None, db, registry, quota,
-                ))
-            } else {
-                gui::run_gui(rt, workspace, cfg, None, db, registry, quota)
-            }
+            let ui = Launch::new(&workspace, cli.tier, cli.routing, cli.single)?;
+            rt.block_on(tui::run_tui(
+                workspace,
+                ui.config,
+                ui.first_run,
+                None,
+                ui.storage,
+                ui.registry,
+                ui.quota,
+            ))
         }
+    }
+}
+
+/// What either interface needs to start, with command-line overrides applied.
+struct Launch {
+    config: Config,
+    first_run: bool,
+    storage: Storage,
+    registry: Arc<ProviderRegistry>,
+    quota: Arc<QuotaManager>,
+}
+
+impl Launch {
+    fn new(
+        workspace: &Path,
+        tier: Option<String>,
+        routing: Option<RoutingMode>,
+        single: Option<String>,
+    ) -> Result<Self> {
+        let (mut config, existed) = Config::load(workspace)?;
+        apply_tier(&mut config, tier);
+        if let Some(mode) = routing {
+            config.routing_mode = mode;
+        }
+        if let Some(ref spec) = single {
+            config.routing_mode = RoutingMode::Single;
+            config.single_target = config.parse_target_spec(spec, EffortLevel::Medium);
+        }
+        let storage = Storage::open(&Config::default_db_path()?)?;
+        let registry = Arc::new(ProviderRegistry::from_config(&config));
+        let quota = Arc::new(QuotaManager::new(
+            config.clone(),
+            storage.clone(),
+            registry.clone(),
+        ));
+        Ok(Self {
+            config,
+            first_run: !existed,
+            storage,
+            registry,
+            quota,
+        })
     }
 }
 
@@ -199,9 +253,7 @@ async fn cmd_init(workspace: &Path) -> Result<()> {
         None => Vec::new(),
     };
 
-    let mut auto_cfg = build_auto_config(&infos, &agy_models, &opencode_models);
-    auto_cfg.tier = existing.tier.clone();
-    auto_cfg.model_tiers = existing.model_tiers.clone();
+    let auto_cfg = build_auto_config(&existing, &infos, &agy_models, &opencode_models);
     let path = auto_cfg.save_global()?;
     println!("\nSaved config to {}", path.display());
     println!(
@@ -248,12 +300,7 @@ async fn cmd_limits(workspace: &Path, tier_override: Option<String>) -> Result<(
         } else {
             "INELIGIBLE"
         };
-        println!(
-            "  {:<10} [{}]  {}",
-            q.provider,
-            state,
-            q.compact_summary()
-        );
+        println!("  {:<10} [{}]  {}", q.provider, state, q.compact_summary());
         if let Some(ref why) = q.ineligible_reason {
             println!("      reason : {why}");
         }
@@ -356,7 +403,8 @@ async fn cmd_run(
         0,
     )?;
 
-    let manual = use_target.map(|spec| cfg.parse_target_spec(&spec, effort.unwrap_or(EffortLevel::Medium)));
+    let manual =
+        use_target.map(|spec| cfg.parse_target_spec(&spec, effort.unwrap_or(EffortLevel::Medium)));
 
     let quotas = quota.snapshot().await;
     let git = capture_git_snapshot(workspace).await;

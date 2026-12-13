@@ -177,7 +177,9 @@ impl FromStr for EffortLevel {
             "medium" | "med" | "standard" => Ok(Self::Medium),
             "high" | "hard" => Ok(Self::High),
             "deep" | "max" | "xhigh" => Ok(Self::Deep),
-            other => anyhow::bail!("Unknown effort level '{other}'. Expected: low, medium, high, deep"),
+            other => {
+                anyhow::bail!("Unknown effort level '{other}'. Expected: low, medium, high, deep")
+            }
         }
     }
 }
@@ -191,11 +193,7 @@ pub struct ModelTarget {
 }
 
 impl ModelTarget {
-    pub fn new(
-        provider: impl Into<String>,
-        model: impl Into<String>,
-        effort: EffortLevel,
-    ) -> Self {
+    pub fn new(provider: impl Into<String>, model: impl Into<String>, effort: EffortLevel) -> Self {
         Self {
             provider: provider.into(),
             model: model.into(),
@@ -241,7 +239,11 @@ impl Default for RouterConfig {
         Self {
             primary: ModelTarget::new("agy", "gemini-4-hydrogen-medium", EffortLevel::Medium),
             fallbacks: vec![
-                ModelTarget::new("opencode", "opencode/muse-ember-1.1-free", EffortLevel::Medium),
+                ModelTarget::new(
+                    "opencode",
+                    "opencode/muse-ember-1.1-free",
+                    EffortLevel::Medium,
+                ),
                 ModelTarget::new("claude", "haiku", EffortLevel::Low),
             ],
             timeout_secs: default_router_timeout(),
@@ -305,17 +307,29 @@ impl Default for EffortTiers {
             medium: vec![
                 ModelTarget::new("claude", "sonnet", EffortLevel::Medium),
                 ModelTarget::new("agy", "gemini-4-carbon-medium", EffortLevel::Medium),
-                ModelTarget::new("opencode", "opencode/muse-ember-1.1-free", EffortLevel::Medium),
+                ModelTarget::new(
+                    "opencode",
+                    "opencode/muse-ember-1.1-free",
+                    EffortLevel::Medium,
+                ),
             ],
             high: vec![
                 ModelTarget::new("claude", "sonnet", EffortLevel::High),
                 ModelTarget::new("agy", "gemini-4-neon-high", EffortLevel::High),
-                ModelTarget::new("opencode", "opencode/muse-ember-1.1-free", EffortLevel::High),
+                ModelTarget::new(
+                    "opencode",
+                    "opencode/muse-ember-1.1-free",
+                    EffortLevel::High,
+                ),
             ],
             deep: vec![
                 ModelTarget::new("claude", "opus", EffortLevel::Deep),
                 ModelTarget::new("agy", "gemini-4-neon-xhigh", EffortLevel::Deep),
-                ModelTarget::new("opencode", "opencode/muse-ember-1.1-free", EffortLevel::Deep),
+                ModelTarget::new(
+                    "opencode",
+                    "opencode/muse-ember-1.1-free",
+                    EffortLevel::Deep,
+                ),
             ],
         }
     }
@@ -479,9 +493,12 @@ impl Config {
             let mut base = toml::Value::try_from(&config)
                 .context("Failed to serialize base config for local overlay")?;
             merge_toml_values(&mut base, overlay);
-            config = base
-                .try_into::<Config>()
-                .with_context(|| format!("Failed to apply local overrides from {}", local_path.display()))?;
+            config = base.try_into::<Config>().with_context(|| {
+                format!(
+                    "Failed to apply local overrides from {}",
+                    local_path.display()
+                )
+            })?;
         }
 
         Ok((config, existed))
@@ -495,6 +512,59 @@ impl Config {
         let body = toml::to_string_pretty(self)?;
         std::fs::write(&path, body)?;
         Ok(path)
+    }
+
+    /// Writes only the named top-level or dotted settings into the global config. Everything
+    /// else in that file is kept, so `.kern.toml` overrides and command-line flags that are
+    /// part of the live config do not leak into it.
+    pub fn persist(&self, keys: &[&str]) -> Result<PathBuf> {
+        let path = Self::global_config_path()?;
+        self.persist_to(&path, keys)?;
+        Ok(path)
+    }
+
+    fn persist_to(&self, path: &Path, keys: &[&str]) -> Result<()> {
+        let mut file: toml::Value = match std::fs::read_to_string(path) {
+            Ok(raw) => toml::from_str(&raw)
+                .with_context(|| format!("Failed to parse {}", path.display()))?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                toml::Value::try_from(Config::default())?
+            }
+            Err(e) => return Err(e.into()),
+        };
+        let live = toml::Value::try_from(self)?;
+        for key in keys {
+            let (parents, leaf) = match key.rsplit_once('.') {
+                Some((p, l)) => (p.split('.').collect::<Vec<_>>(), l),
+                None => (Vec::new(), *key),
+            };
+            let value = parents
+                .iter()
+                .try_fold(&live, |v, k| v.get(k))
+                .and_then(|v| v.get(leaf))
+                .cloned();
+            let mut table = file.as_table_mut().context("Config is not a TOML table")?;
+            for part in &parents {
+                table = table
+                    .entry(part.to_string())
+                    .or_insert_with(|| toml::Value::Table(Default::default()))
+                    .as_table_mut()
+                    .with_context(|| format!("Config key {part} is not a table"))?;
+            }
+            match value {
+                Some(v) => {
+                    table.insert(leaf.to_string(), v);
+                }
+                None => {
+                    table.remove(leaf);
+                }
+            }
+        }
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::write(path, toml::to_string_pretty(&file)?)?;
+        Ok(())
     }
 
     pub fn provider_binary(&self, provider: &str) -> String {
@@ -544,6 +614,32 @@ mod tests {
     use super::*;
 
     #[test]
+    fn persist_writes_only_the_named_settings() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let mut saved = Config {
+            tier: Some("cheap".into()),
+            ..Config::default()
+        };
+        std::fs::write(&path, toml::to_string_pretty(&saved).unwrap()).unwrap();
+
+        // The live config carries a project override the user never chose globally.
+        saved.allowed_tools = vec!["Bash(rm:*)".into()];
+        saved.routing_mode = RoutingMode::Council;
+        saved.router.confirm_expensive = false;
+        saved.tier = None;
+        saved
+            .persist_to(&path, &["routing_mode", "tier", "router.confirm_expensive"])
+            .unwrap();
+
+        let got: Config = toml::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(got.routing_mode, RoutingMode::Council);
+        assert_eq!(got.tier, None);
+        assert!(!got.router.confirm_expensive);
+        assert!(got.allowed_tools.is_empty());
+    }
+
+    #[test]
     fn config_toml_roundtrip() {
         let cfg = Config::default();
         let serialized = toml::to_string_pretty(&cfg).expect("serialize");
@@ -557,17 +653,30 @@ mod tests {
 
     #[test]
     fn permission_mode_parsing() {
-        assert_eq!(PermissionMode::from_str("ask").unwrap(), PermissionMode::Ask);
-        assert_eq!(PermissionMode::from_str("plan").unwrap(), PermissionMode::Ask);
-        assert_eq!(PermissionMode::from_str("code").unwrap(), PermissionMode::Code);
-        assert_eq!(PermissionMode::from_str("yolo").unwrap(), PermissionMode::Yolo);
+        assert_eq!(
+            PermissionMode::from_str("ask").unwrap(),
+            PermissionMode::Ask
+        );
+        assert_eq!(
+            PermissionMode::from_str("plan").unwrap(),
+            PermissionMode::Ask
+        );
+        assert_eq!(
+            PermissionMode::from_str("code").unwrap(),
+            PermissionMode::Code
+        );
+        assert_eq!(
+            PermissionMode::from_str("yolo").unwrap(),
+            PermissionMode::Yolo
+        );
         assert!(PermissionMode::from_str("invalid").is_err());
     }
 
     #[test]
     fn partial_toml_overlay_preserves_base_fields() {
         let mut base = toml::Value::try_from(Config::default()).unwrap();
-        let overlay: toml::Value = toml::from_str("tier = \"cheap\"\ndefault_mode = \"ask\"\n").unwrap();
+        let overlay: toml::Value =
+            toml::from_str("tier = \"cheap\"\ndefault_mode = \"ask\"\n").unwrap();
         merge_toml_values(&mut base, overlay);
         let merged: Config = base.try_into().unwrap();
         assert_eq!(merged.tier.as_deref(), Some("cheap"));

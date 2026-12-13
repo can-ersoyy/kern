@@ -226,7 +226,8 @@ impl Router {
                 Ok(Err(err)) => {
                     let msg = err.to_string();
                     if crate::providers::looks_like_rate_limit(&msg) {
-                        self.quota.record_rate_limit(&candidate.provider, &msg, None);
+                        self.quota
+                            .record_rate_limit(&candidate.provider, &msg, None);
                     }
                 }
                 Err(_) => {
@@ -440,10 +441,8 @@ pub fn select_council_members(
     let tier = config.tiers.targets_for(effort);
 
     for provider in ["claude", "agy", "opencode"] {
-        let eligible = quotas.is_empty()
-            || quotas
-                .iter()
-                .any(|q| q.provider == provider && q.eligible);
+        let eligible =
+            quotas.is_empty() || quotas.iter().any(|q| q.provider == provider && q.eligible);
         if !eligible {
             continue;
         }
@@ -574,30 +573,26 @@ mod tests {
     use chrono::Utc;
 
     fn mock_quotas(agy_ok: bool, oc_ok: bool, claude_ok: bool) -> Vec<ProviderQuotaStatus> {
-        [
-            ("agy", agy_ok),
-            ("opencode", oc_ok),
-            ("claude", claude_ok),
-        ]
-        .into_iter()
-        .map(|(p, ok)| ProviderQuotaStatus {
-            provider: p.to_string(),
-            installed: ok,
-            enabled: ok,
-            eligible: ok,
-            ineligible_reason: if ok { None } else { Some("unavailable".into()) },
-            buckets: vec![],
-            today_cost_usd: 0.0,
-            today_tokens: 0,
-            five_hour_tokens: 0,
-            weekly_tokens: 0,
-            daily_budget_usd: None,
-            effective_remaining: Some(if ok { 0.9 } else { 0.0 }),
-            cooldown: None,
-            note: None,
-            refreshed_at: Utc::now(),
-        })
-        .collect()
+        [("agy", agy_ok), ("opencode", oc_ok), ("claude", claude_ok)]
+            .into_iter()
+            .map(|(p, ok)| ProviderQuotaStatus {
+                provider: p.to_string(),
+                installed: ok,
+                enabled: ok,
+                eligible: ok,
+                ineligible_reason: if ok { None } else { Some("unavailable".into()) },
+                buckets: vec![],
+                today_cost_usd: 0.0,
+                today_tokens: 0,
+                five_hour_tokens: 0,
+                weekly_tokens: 0,
+                daily_budget_usd: None,
+                effective_remaining: Some(if ok { 0.9 } else { 0.0 }),
+                cooldown: None,
+                note: None,
+                refreshed_at: Utc::now(),
+            })
+            .collect()
     }
 
     #[test]
@@ -606,7 +601,9 @@ mod tests {
         assert!(is_trivial_prompt("Reply with exactly: KERN_OK"));
         assert!(!is_trivial_prompt("what does main.rs do?"));
         assert!(!is_trivial_prompt("why is this failing?"));
-        assert!(!is_trivial_prompt("refactor src/auth.rs and add unit tests"));
+        assert!(!is_trivial_prompt(
+            "refactor src/auth.rs and add unit tests"
+        ));
         assert!(!is_trivial_prompt("fix the login bug in the backend"));
         assert!(!is_trivial_prompt("line 1\nline 2"));
     }

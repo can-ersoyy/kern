@@ -105,10 +105,7 @@ pub fn prepare_handoff_prompt(
     }
 }
 
-pub fn build_compaction_prompt(
-    existing_summary: Option<&str>,
-    turns: &[TurnRecord],
-) -> String {
+pub fn build_compaction_prompt(existing_summary: Option<&str>, turns: &[TurnRecord]) -> String {
     let mut out = String::from(
         "Summarize the following coding session into a concise, high-signal technical checkpoint.\n\
          Preserve: (1) user goals & constraints, (2) key decisions & architecture, (3) files created/modified, \
@@ -135,12 +132,7 @@ pub fn build_compaction_prompt(
 pub fn fallback_extractive_summary(turns: &[TurnRecord]) -> String {
     let mut lines = Vec::new();
     for t in turns.iter().rev().take(10).rev() {
-        let one_line: String = t
-            .content
-            .replace('\n', " ")
-            .chars()
-            .take(160)
-            .collect();
+        let one_line: String = t.content.replace('\n', " ").chars().take(160).collect();
         lines.push(format!("- {}: {one_line}", t.role));
     }
     lines.join("\n")
@@ -188,12 +180,7 @@ pub fn build_handoff_preamble(
             &turns[..start]
         };
         for t in earlier_slice {
-            let one_line: String = t
-                .content
-                .replace('\n', " ")
-                .chars()
-                .take(180)
-                .collect();
+            let one_line: String = t.content.replace('\n', " ").chars().take(180).collect();
             let who = if t.role == "user" {
                 "user".to_string()
             } else {
@@ -234,7 +221,9 @@ mod tests {
     #[test]
     fn same_provider_resumes_native_session_and_cross_provider_uses_handoff() {
         let db = Storage::open_in_memory().unwrap();
-        let s = db.create_session("s", "/tmp", PermissionMode::Code).unwrap();
+        let s = db
+            .create_session("s", "/tmp", PermissionMode::Code)
+            .unwrap();
         db.append_turn(
             &s.id,
             "user",

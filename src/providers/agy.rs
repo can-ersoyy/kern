@@ -407,9 +407,10 @@ impl ProviderAdapter for AgyAdapter {
             .arg("--output-format")
             .arg("stream-json")
             .arg("--model")
-            .arg(&req.model)
-            .arg("--effort")
-            .arg(req.effort.cli_effort_arg());
+            .arg(&req.model);
+        if !model_sets_effort(&req.model) {
+            cmd.arg("--effort").arg(req.effort.cli_effort_arg());
+        }
 
         match req.permission_mode {
             PermissionMode::Ask => {
@@ -499,8 +500,12 @@ impl ProviderAdapter for AgyAdapter {
             .arg("json")
             .arg("--model")
             .arg(model)
-            .arg("--effort")
-            .arg("medium")
+            .args(
+                (!model_sets_effort(model))
+                    .then_some(["--effort", "medium"])
+                    .into_iter()
+                    .flatten(),
+            )
             .arg("--mode")
             .arg("plan")
             .arg("--disable-slash-commands")
@@ -592,9 +597,23 @@ pub fn parse_agy_models_output(text: &str) -> Vec<String> {
     models
 }
 
+/// agy rejects `--effort` next to a model whose name already fixes one.
+fn model_sets_effort(model: &str) -> bool {
+    model.rsplit_once('-').is_some_and(|(_, tail)| {
+        matches!(tail, "none" | "low" | "medium" | "high" | "xhigh" | "max")
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn effort_flag_is_only_for_models_without_one() {
+        assert!(model_sets_effort("gemini-4-hydrogen-low"));
+        assert!(!model_sets_effort("gemini-4-hydrogen"));
+        assert!(!model_sets_effort("claude-sonnet-5"));
+    }
 
     #[test]
     fn parses_real_agy_usage_json() {

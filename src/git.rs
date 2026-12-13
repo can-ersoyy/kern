@@ -60,19 +60,6 @@ pub struct GitSnapshot {
     pub changed_files: Vec<String>,
     pub files: Vec<DiffFile>,
     pub diff_lines: Vec<DiffLine>,
-    pub stat_summary: String,
-}
-
-impl GitSnapshot {
-    /// Returns the diff lines for a specific file index (`Some(i)`), or all files (`None`).
-    pub fn lines_for(&self, selected_file: Option<usize>) -> &[DiffLine] {
-        if let Some(idx) = selected_file {
-            if let Some(f) = self.files.get(idx) {
-                return &f.lines;
-            }
-        }
-        &self.diff_lines
-    }
 }
 
 const MAX_DIFF_LINES_TOTAL: usize = 3000;
@@ -168,9 +155,6 @@ pub async fn capture_git_snapshot(workspace: &Path) -> GitSnapshot {
     extras.sort_by(|a, b| a.path.cmp(&b.path));
     files.extend(extras);
 
-    let total_additions: usize = files.iter().map(|f| f.additions).sum();
-    let total_deletions: usize = files.iter().map(|f| f.deletions).sum();
-
     let mut diff_lines: Vec<DiffLine> = Vec::new();
     for f in &files {
         if diff_lines.len() >= MAX_DIFF_LINES_TOTAL {
@@ -194,25 +178,12 @@ pub async fn capture_git_snapshot(workspace: &Path) -> GitSnapshot {
         });
     }
 
-    let stat_summary = if files.is_empty() {
-        "clean".to_string()
-    } else {
-        format!(
-            "{} file{} +{} -{}",
-            files.len(),
-            if files.len() == 1 { "" } else { "s" },
-            total_additions,
-            total_deletions
-        )
-    };
-
     GitSnapshot {
         is_repo: true,
         branch,
         changed_files,
         files,
         diff_lines,
-        stat_summary,
     }
 }
 
@@ -428,8 +399,90 @@ pub async fn is_git_repo_with_head(workspace: &Path) -> bool {
         .is_ok_and(|s| s.success())
 }
 
-/// Creates a detached temporary git worktree at `HEAD` for isolated parallel agent edits.
-pub async fn create_worktree(workspace: &Path, label: &str) -> Result<PathBuf> {
+/// Runs `git` in `dir` and returns trimmed stdout, failing on a non-zero exit.
+async fn git_stdout(dir: &Path, args: &[&str], envs: &[(&str, &Path)]) -> Result<String> {
+    let mut cmd = Command::new("git");
+    cmd.current_dir(dir).args(args).stdin(Stdio::null());
+    for (k, v) in envs {
+        cmd.env(k, v);
+    }
+    let out = cmd
+        .output()
+        .await
+        .with_context(|| format!("Failed to run `git {}`", args.join(" ")))?;
+    if !out.status.success() {
+        anyhow::bail!(
+            "git {} failed: {}",
+            args.first().copied().unwrap_or(""),
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+}
+
+/// Records the current working tree (staged, unstaged and non-ignored untracked files) as a
+/// dangling commit on top of `HEAD`. Uses a throwaway index, so the real index, the working
+/// tree and all refs are left alone.
+pub async fn snapshot_tree(dir: &Path) -> Result<String> {
+    let index = std::env::temp_dir().join(format!("kern-index-{}", Uuid::new_v4()));
+    let real = git_stdout(dir, &["rev-parse", "--git-path", "index"], &[]).await?;
+    // Seeding from the real index keeps its stat cache, so unchanged files are not re-hashed.
+    let _ = std::fs::copy(dir.join(real), &index);
+    let result = async {
+        let env: [(&str, &Path); 1] = [("GIT_INDEX_FILE", &index)];
+        git_stdout(dir, &["add", "-A", "--", ":/"], &env).await?;
+        let tree = git_stdout(dir, &["write-tree"], &env).await?;
+        let who = Path::new("kern");
+        let mail = Path::new("kern@localhost");
+        let mut commit = vec!["commit-tree", &tree, "-m", "kern snapshot"];
+        // A repository without a commit yet has no HEAD to build on.
+        if git_stdout(dir, &["rev-parse", "--verify", "-q", "HEAD"], &[])
+            .await
+            .is_ok()
+        {
+            commit.extend(["-p", "HEAD"]);
+        }
+        git_stdout(
+            dir,
+            &commit,
+            &[
+                ("GIT_AUTHOR_NAME", who),
+                ("GIT_AUTHOR_EMAIL", mail),
+                ("GIT_COMMITTER_NAME", who),
+                ("GIT_COMMITTER_EMAIL", mail),
+            ],
+        )
+        .await
+    }
+    .await;
+    let _ = std::fs::remove_file(&index);
+    result
+}
+
+/// Adds a detached worktree at `commit` in `wt_path`.
+pub async fn add_worktree(workspace: &Path, commit: &str, wt_path: &Path) -> Result<()> {
+    let path = wt_path.to_string_lossy();
+    git_stdout(
+        workspace,
+        &["worktree", "add", "--detach", &path, commit],
+        &[],
+    )
+    .await
+    .map(|_| ())
+}
+
+/// The directory inside `wt_path` that corresponds to `workspace` (which may be a
+/// subdirectory of its repository).
+pub async fn worktree_cwd(workspace: &Path, wt_path: &Path) -> PathBuf {
+    match git_stdout(workspace, &["rev-parse", "--show-prefix"], &[]).await {
+        Ok(prefix) if !prefix.is_empty() => wt_path.join(prefix),
+        _ => wt_path.to_path_buf(),
+    }
+}
+
+/// Creates a temporary worktree holding a snapshot of the workspace. Returns its path and
+/// the snapshot commit, which is the merge base for [`merge_worktree`].
+pub async fn create_worktree(workspace: &Path, label: &str) -> Result<(PathBuf, String)> {
     let safe_label: String = label
         .chars()
         .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
@@ -437,95 +490,138 @@ pub async fn create_worktree(workspace: &Path, label: &str) -> Result<PathBuf> {
         .collect();
     let short_id = &Uuid::new_v4().to_string()[..8];
     let wt_path = std::env::temp_dir().join(format!("kern-wt-{safe_label}-{short_id}"));
+    let base = snapshot_tree(workspace).await?;
+    add_worktree(workspace, &base, &wt_path).await?;
+    Ok((wt_path, base))
+}
 
+/// Everything changed in a worktree since `base`, parsed for display.
+pub async fn worktree_diff(wt_path: &Path, base: &str) -> Result<Vec<DiffFile>> {
+    let result = snapshot_tree(wt_path).await?;
+    let raw = git_stdout(
+        wt_path,
+        &["diff", "--no-color", "--no-renames", base, &result],
+        &[],
+    )
+    .await?;
+    let names = git_stdout(
+        wt_path,
+        &["diff", "--name-status", "--no-renames", base, &result],
+        &[],
+    )
+    .await?;
+    let mut by_path = parse_unified_diff(&raw);
+    Ok(names
+        .lines()
+        .filter_map(|line| {
+            let (code, path) = line.split_once('\t')?;
+            let status = match code.chars().next() {
+                Some('A') => FileStatus::Added,
+                Some('D') => FileStatus::Deleted,
+                _ => FileStatus::Modified,
+            };
+            let mut file = by_path.remove(path).unwrap_or_else(|| DiffFile {
+                path: path.to_string(),
+                status,
+                additions: 0,
+                deletions: 0,
+                lines: Vec::new(),
+            });
+            file.status = status;
+            Some(file)
+        })
+        .collect())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MergeOutcome {
+    /// The changes are now in the workspace (unstaged).
+    Applied,
+    NoChanges,
+    /// Both sides edited these files incompatibly. The workspace was not touched.
+    Conflicts(Vec<String>),
+}
+
+/// Three-way merges a worktree's changes since `base` into the workspace's working tree.
+/// Needs git 2.40 or newer (`merge-tree --merge-base`).
+pub async fn merge_worktree(workspace: &Path, base: &str, wt_path: &Path) -> Result<MergeOutcome> {
+    let theirs = snapshot_tree(wt_path).await?;
+    let ours = snapshot_tree(workspace).await?;
+    let merge_base = format!("--merge-base={base}");
     let out = Command::new("git")
         .current_dir(workspace)
-        .args(["worktree", "add", "--detach"])
-        .arg(&wt_path)
-        .arg("HEAD")
+        .args([
+            "merge-tree",
+            "--write-tree",
+            "--name-only",
+            "--no-messages",
+            &merge_base,
+            &ours,
+            &theirs,
+        ])
         .stdin(Stdio::null())
         .output()
         .await
-        .context("Failed to run `git worktree add`")?;
-    if !out.status.success() {
-        anyhow::bail!(
-            "git worktree add failed: {}",
+        .context("Failed to run `git merge-tree`")?;
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let mut lines = stdout.lines();
+    let tree = lines.next().unwrap_or_default().to_string();
+    match out.status.code() {
+        Some(0) => {}
+        Some(1) => {
+            return Ok(MergeOutcome::Conflicts(
+                lines
+                    .filter(|l| !l.is_empty())
+                    .map(ToString::to_string)
+                    .collect(),
+            ))
+        }
+        _ => anyhow::bail!(
+            "git merge-tree failed: {}",
             String::from_utf8_lossy(&out.stderr).trim()
+        ),
+    }
+
+    let patch = Command::new("git")
+        .current_dir(workspace)
+        .args([
+            "diff",
+            "--binary",
+            "--full-index",
+            "--no-renames",
+            &ours,
+            &tree,
+        ])
+        .stdin(Stdio::null())
+        .output()
+        .await
+        .context("Failed to build merge patch")?
+        .stdout;
+    if patch.is_empty() {
+        return Ok(MergeOutcome::NoChanges);
+    }
+
+    // `git apply` is all-or-nothing and, run from the top level, covers the whole repository.
+    let top = git_stdout(workspace, &["rev-parse", "--show-toplevel"], &[]).await?;
+    let mut child = Command::new("git")
+        .current_dir(top)
+        .args(["apply", "--whitespace=nowarn", "-"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .context("Failed to spawn `git apply`")?;
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin.write_all(&patch).await?;
+    }
+    let applied = child.wait_with_output().await?;
+    if !applied.status.success() {
+        anyhow::bail!(
+            "git apply failed: {}",
+            String::from_utf8_lossy(&applied.stderr).trim()
         );
     }
-    Ok(wt_path)
-}
-
-#[derive(Debug, Default)]
-pub struct WorktreeChanges {
-    pub patch: String,
-    pub untracked: Vec<(String, Vec<u8>)>,
-}
-
-/// Captures tracked diffs (`git diff --binary HEAD`) and new untracked files from a worktree.
-pub async fn capture_worktree_changes(wt_path: &Path) -> Result<WorktreeChanges> {
-    let diff_out = Command::new("git")
-        .current_dir(wt_path)
-        .args(["diff", "--binary", "HEAD"])
-        .stdin(Stdio::null())
-        .output()
-        .await
-        .context("Failed to capture worktree diff")?;
-    let patch = String::from_utf8_lossy(&diff_out.stdout).to_string();
-
-    let status_out = Command::new("git")
-        .current_dir(wt_path)
-        .args(["status", "--porcelain=v1", "-uall"])
-        .stdin(Stdio::null())
-        .output()
-        .await
-        .context("Failed to inspect worktree status")?;
-    let parsed = parse_porcelain_status(&String::from_utf8_lossy(&status_out.stdout));
-    let mut untracked = Vec::new();
-    for (status, rel_path) in parsed {
-        if status == FileStatus::Untracked {
-            if let Ok(bytes) = std::fs::read(wt_path.join(&rel_path)) {
-                untracked.push((rel_path, bytes));
-            }
-        }
-    }
-
-    Ok(WorktreeChanges { patch, untracked })
-}
-
-/// Applies captured worktree changes back onto `workspace`.
-pub async fn apply_worktree_changes(workspace: &Path, changes: &WorktreeChanges) -> Result<()> {
-    if !changes.patch.trim().is_empty() {
-        let mut child = Command::new("git")
-            .current_dir(workspace)
-            .args(["apply", "--3way", "--whitespace=nowarn", "-"])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .context("Failed to spawn `git apply`")?;
-        if let Some(mut stdin) = child.stdin.take() {
-            stdin.write_all(changes.patch.as_bytes()).await?;
-            drop(stdin);
-        }
-        let out = child.wait_with_output().await?;
-        if !out.status.success() {
-            anyhow::bail!(
-                "git apply conflict: {}",
-                String::from_utf8_lossy(&out.stderr).trim()
-            );
-        }
-    }
-
-    for (rel_path, bytes) in &changes.untracked {
-        let dest = workspace.join(rel_path);
-        if let Some(parent) = dest.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        std::fs::write(&dest, bytes)
-            .with_context(|| format!("Failed to write new file {}", dest.display()))?;
-    }
-    Ok(())
+    Ok(MergeOutcome::Applied)
 }
 
 /// Removes a temporary git worktree cleanly.
@@ -610,38 +706,106 @@ mod tests {
 
         let bin_diff = build_untracked_file_diff(dir.path(), "bin.dat");
         assert_eq!(bin_diff.additions, 0);
-        assert!(bin_diff.lines.iter().any(|l| l.text.contains("binary file")));
+        assert!(bin_diff
+            .lines
+            .iter()
+            .any(|l| l.text.contains("binary file")));
+    }
+
+    fn repo() -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path();
+        for args in [
+            &["init"][..],
+            &["config", "user.email", "test@kern.dev"],
+            &["config", "user.name", "kern"],
+        ] {
+            sh(ws, args);
+        }
+        std::fs::write(ws.join("a.txt"), "one\ntwo\nthree\nfour\nfive\n").unwrap();
+        sh(ws, &["add", "a.txt"]);
+        sh(ws, &["commit", "-m", "init"]);
+        dir
+    }
+
+    fn sh(ws: &Path, args: &[&str]) -> String {
+        let out = std::process::Command::new("git")
+            .current_dir(ws)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "git {args:?}");
+        String::from_utf8_lossy(&out.stdout).to_string()
+    }
+
+    fn read(path: PathBuf) -> String {
+        std::fs::read_to_string(path).unwrap()
     }
 
     #[tokio::test]
-    async fn worktree_lifecycle_captures_and_applies_edits_and_new_files() {
-        let dir = tempfile::tempdir().unwrap();
+    async fn worktree_sees_uncommitted_work_and_merges_beside_it() {
+        let dir = repo();
         let ws = dir.path();
-        let run = |args: &[&str]| {
-            std::process::Command::new("git")
-                .current_dir(ws)
-                .args(args)
-                .output()
-                .unwrap()
-        };
-        assert!(run(&["init"]).status.success());
-        assert!(run(&["config", "user.email", "test@kern.dev"]).status.success());
-        assert!(run(&["config", "user.name", "kern"]).status.success());
-        std::fs::write(ws.join("a.txt"), "hello\n").unwrap();
-        assert!(run(&["add", "a.txt"]).status.success());
-        assert!(run(&["commit", "-m", "init"]).status.success());
+        // Uncommitted state the agent must see, without it being staged or committed.
+        std::fs::write(ws.join("a.txt"), "ONE\ntwo\nthree\nfour\nfive\n").unwrap();
+        std::fs::write(ws.join("draft.txt"), "wip\n").unwrap();
 
-        assert!(is_git_repo_with_head(ws).await);
-        let wt = create_worktree(ws, "t1").await.unwrap();
-        std::fs::write(wt.join("a.txt"), "hello world\n").unwrap();
+        let (wt, base) = create_worktree(ws, "t1").await.unwrap();
+        assert!(read(wt.join("a.txt")).starts_with("ONE"));
+        assert_eq!(read(wt.join("draft.txt")), "wip\n");
+
+        std::fs::write(wt.join("a.txt"), "ONE\ntwo\nthree\nfour\nFIVE\n").unwrap();
         std::fs::write(wt.join("b.txt"), "new file\n").unwrap();
+        // The workspace keeps changing while the agent works.
+        std::fs::write(ws.join("draft.txt"), "wip, still\n").unwrap();
 
-        let changes = capture_worktree_changes(&wt).await.unwrap();
+        let diff = worktree_diff(&wt, &base).await.unwrap();
+        let paths: Vec<_> = diff.iter().map(|f| f.path.as_str()).collect();
+        assert_eq!(paths, ["a.txt", "b.txt"]);
+
+        let outcome = merge_worktree(ws, &base, &wt).await.unwrap();
         remove_worktree(ws, &wt).await;
+        assert_eq!(outcome, MergeOutcome::Applied);
         assert!(!wt.exists());
+        assert_eq!(read(ws.join("a.txt")), "ONE\ntwo\nthree\nfour\nFIVE\n");
+        assert_eq!(read(ws.join("b.txt")), "new file\n");
+        assert_eq!(read(ws.join("draft.txt")), "wip, still\n");
+        assert_eq!(sh(ws, &["diff", "--cached", "--name-only"]), "");
+    }
 
-        apply_worktree_changes(ws, &changes).await.unwrap();
-        assert_eq!(std::fs::read_to_string(ws.join("a.txt")).unwrap(), "hello world\n");
-        assert_eq!(std::fs::read_to_string(ws.join("b.txt")).unwrap(), "new file\n");
+    #[tokio::test]
+    async fn worktree_works_before_the_first_commit() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path();
+        git_stdout(repo, &["init", "-q"], &[]).await.unwrap();
+        std::fs::write(repo.join("a.txt"), "a\n").unwrap();
+
+        let (tree, base) = create_worktree(repo, "unborn").await.unwrap();
+        std::fs::write(tree.join("b.txt"), "b\n").unwrap();
+        let outcome = merge_worktree(repo, &base, &tree).await.unwrap();
+        assert_eq!(outcome, MergeOutcome::Applied);
+        assert_eq!(std::fs::read_to_string(repo.join("b.txt")).unwrap(), "b\n");
+        remove_worktree(repo, &tree).await;
+    }
+
+    #[tokio::test]
+    async fn conflicting_merge_leaves_the_workspace_untouched() {
+        let dir = repo();
+        let ws = dir.path();
+        let (wt, base) = create_worktree(ws, "t2").await.unwrap();
+        std::fs::write(wt.join("a.txt"), "agent\n").unwrap();
+        std::fs::write(wt.join("new.txt"), "agent\n").unwrap();
+        std::fs::write(ws.join("a.txt"), "me\n").unwrap();
+        std::fs::write(ws.join("new.txt"), "me\n").unwrap();
+
+        let outcome = merge_worktree(ws, &base, &wt).await.unwrap();
+        remove_worktree(ws, &wt).await;
+        let MergeOutcome::Conflicts(mut files) = outcome else {
+            panic!("expected conflicts, got {outcome:?}");
+        };
+        files.sort();
+        assert_eq!(files, ["a.txt", "new.txt"]);
+        assert_eq!(read(ws.join("a.txt")), "me\n");
+        assert_eq!(read(ws.join("new.txt")), "me\n");
     }
 }

@@ -5,15 +5,16 @@ use std::time::Instant;
 use ratatui::layout::Rect;
 use tokio::task::AbortHandle;
 
+use crate::agents::{AgentState, AgentTask};
+use crate::app::input::InputBuffer;
 use crate::config::{Config, EffortLevel, ModelTarget, PermissionMode, RoutingMode};
-use crate::git::GitSnapshot;
+use crate::git::{DiffFile, GitSnapshot};
 use crate::orchestrator::executor::{WorkerState, WorkerUpdate};
 use crate::orchestrator::router::RouteDecision;
-use crate::providers::ToolPermissionRequest;
+use crate::providers::{PermissionDecision, ToolPermissionRequest};
 use crate::quota::ProviderQuotaStatus;
 use crate::setup::ProviderSetupInfo;
 use crate::storage::{SessionRecord, TurnRecord, UsageStats};
-use crate::tui::input::InputBuffer;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FocusPane {
@@ -28,14 +29,6 @@ impl FocusPane {
             Self::Center => Self::Left,
             Self::Left => Self::Right,
             Self::Right => Self::Center,
-        }
-    }
-
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Center => "Chat",
-            Self::Left => "Sessions/Quotas",
-            Self::Right => "Diff/Workers",
         }
     }
 }
@@ -59,6 +52,29 @@ pub enum ChatEntryKind {
 pub struct ChatEntry {
     pub kind: ChatEntryKind,
     pub text: String,
+}
+
+/// A tool permission waiting for the user. `owner` is the agent that asked, or `None` for
+/// the main chat.
+pub struct PendingPermission {
+    pub owner: Option<String>,
+    pub request: ToolPermissionRequest,
+}
+
+/// Something in the top bar that reacts to a click.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TopChip {
+    Mode(RoutingMode),
+    Tier,
+    Permission,
+}
+
+/// What one row of the sidebar shows, for clicks.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SidebarRow {
+    Main,
+    Agent(String),
+    Session(usize),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -270,26 +286,67 @@ pub struct AutocompleteState {
 }
 
 const SLASH_COMMANDS: &[(&str, &str)] = &[
+    (
+        "/task",
+        "Run on a parallel agent (/task [cli[:model]] <task>)",
+    ),
+    (
+        "/merge",
+        "Merge the viewed agent's changes into the workspace",
+    ),
+    ("/discard", "Delete the viewed agent and its worktree"),
+    ("/main", "Back to the main chat"),
+    ("/clear-queue", "Drop queued messages"),
     ("/multi", "Switch to MULTI specialist + quota routing"),
-    ("/council", "Switch to COUNCIL parallel multi-CLI + synthesis"),
-    ("/pipeline", "Switch to PIPELINE build -> cross-provider review"),
-    ("/single", "Switch to SINGLE-CLI wrapper (/single cli[:model])"),
-    ("/tier", "Set or inspect model tier (/tier cheap|mid|expensive|off)"),
+    (
+        "/council",
+        "Switch to COUNCIL parallel multi-CLI + synthesis",
+    ),
+    (
+        "/pipeline",
+        "Switch to PIPELINE build -> cross-provider review",
+    ),
+    (
+        "/single",
+        "Switch to SINGLE-CLI wrapper (/single cli[:model])",
+    ),
+    (
+        "/tier",
+        "Set or inspect model tier (/tier cheap|mid|expensive|off)",
+    ),
     ("/cheap", "Switch to cheap model tier"),
     ("/mid", "Switch to mid model tier"),
     ("/expensive", "Switch to expensive model tier"),
-    ("/mode", "Open Mode/Tier picker or set perms (/mode ask|code|yolo)"),
-    ("/use", "Manual override for next turns (/use cli[:model] | auto)"),
-    ("/effort", "Force effort level (/effort low|medium|high|deep|auto)"),
-    ("/compact", "Summarize session history into a compact checkpoint"),
+    (
+        "/mode",
+        "Open Mode/Tier picker or set perms (/mode ask|code|yolo)",
+    ),
+    (
+        "/use",
+        "Manual override for next turns (/use cli[:model] | auto)",
+    ),
+    (
+        "/effort",
+        "Force effort level (/effort low|medium|high|deep|auto)",
+    ),
+    (
+        "/compact",
+        "Summarize session history into a compact checkpoint",
+    ),
     ("/config", "Open live config.toml editor (F8)"),
     ("/diff", "Open zoomed Git Diff viewer (F7)"),
     ("/new", "Start a new session (/new [title])"),
     ("/resume", "Resume a saved session (/resume <id|title>)"),
     ("/delete", "Delete the active session"),
     ("/copy", "Copy latest assistant reply to clipboard"),
-    ("/refresh", "Refresh provider quotas, models, and git status"),
-    ("/mouse", "Toggle mouse capture vs free terminal text selection (F3)"),
+    (
+        "/refresh",
+        "Refresh provider quotas, models, and git status",
+    ),
+    (
+        "/mouse",
+        "Toggle mouse capture vs free terminal text selection (F3)",
+    ),
     ("/setup", "Open the 3-step CLI setup wizard"),
     ("/clear", "Clear visible chat stream"),
     ("/stop", "Stop active execution immediately (Esc)"),
@@ -357,6 +414,10 @@ pub struct UiRegions {
     pub consent_modal: Rect,
     pub consent_list_pane: Rect,
     pub config_editor_modal: Rect,
+    pub top_chips: Vec<(Rect, TopChip)>,
+    pub sidebar_rows: Vec<(u16, SidebarRow)>,
+    pub merge_button: Rect,
+    pub discard_button: Rect,
 }
 
 impl UiRegions {
@@ -398,7 +459,21 @@ pub struct AppState {
     pub workers: Vec<WorkerUpdate>,
     pub worker_index: HashMap<String, usize>,
     pub pending_plan: Option<PendingPlan>,
-    pub pending_permission: Option<ToolPermissionRequest>,
+    pub permissions: VecDeque<PendingPermission>,
+    pub agents: Vec<AgentTask>,
+    pub agent_root: Option<PathBuf>,
+    pub agent_aborts: HashMap<String, AbortHandle>,
+    pub agent_live: HashMap<String, String>,
+    pub agent_diffs: HashMap<String, Vec<DiffFile>>,
+    /// Agent whose transcript and diff are on screen; `None` is the main chat.
+    pub selected_agent: Option<String>,
+    pub merging: Option<String>,
+    /// Agent awaiting a second discard.
+    pub discard_armed: Option<String>,
+    /// Last keystroke into the composer; approval keys are ignored right after one.
+    pub last_typed: Option<Instant>,
+    /// Text to hand to the terminal's own clipboard (OSC 52) on the next frame.
+    pub osc52: Option<String>,
     pub allowed_session_tools: HashSet<String>,
     pub queued_prompts: VecDeque<String>,
     pub active_abort: Option<AbortHandle>,
@@ -450,10 +525,7 @@ impl AppState {
         let setup_wizard = SetupWizardState::from_config(&config, first_run || none_installed);
 
         if turns.is_empty() {
-            entries.push(ChatEntry {
-                kind: ChatEntryKind::System,
-                text: build_usage_guide(&config, &setup_infos),
-            });
+            // An empty transcript shows the welcome screen; only a first run needs more.
             if first_run && any_missing {
                 entries.push(ChatEntry {
                     kind: ChatEntryKind::System,
@@ -531,15 +603,23 @@ impl AppState {
             workers: Vec::new(),
             worker_index: HashMap::new(),
             pending_plan: None,
-            pending_permission: None,
+            permissions: VecDeque::new(),
+            agents: Vec::new(),
+            agent_root: None,
+            agent_aborts: HashMap::new(),
+            agent_live: HashMap::new(),
+            agent_diffs: HashMap::new(),
+            selected_agent: None,
+            merging: None,
+            discard_armed: None,
+            last_typed: None,
+            osc52: None,
             allowed_session_tools: HashSet::new(),
             queued_prompts: VecDeque::new(),
             active_abort: None,
             current_run_id: 0,
             busy: false,
-            status_message:
-                "F2:Mode | F3:SelectText | Ctrl+Y:Copy | F4:Tier | F7:Diff | F8:Config | S-Tab:Perms"
-                    .to_string(),
+            status_message: "Ready".to_string(),
             input: InputBuffer::default(),
             prompt_history: Vec::new(),
             history_cursor: None,
@@ -619,15 +699,72 @@ impl AppState {
         true
     }
 
+    pub fn agent(&self, id: &str) -> Option<&AgentTask> {
+        self.agents.iter().find(|a| a.id == id)
+    }
+
+    pub fn viewed_agent(&self) -> Option<&AgentTask> {
+        self.selected_agent.as_deref().and_then(|id| self.agent(id))
+    }
+
+    pub fn agents_running(&self) -> bool {
+        self.agents.iter().any(|a| a.state == AgentState::Running)
+    }
+
+    /// The files the diff panel shows: the viewed agent's, or the workspace's.
+    pub fn diff_files(&self) -> &[DiffFile] {
+        match self.selected_agent.as_deref() {
+            Some(id) => self.agent_diffs.get(id).map_or(&[], Vec::as_slice),
+            None => &self.git.files,
+        }
+    }
+
+    /// Switches between the main chat (`None`) and an agent.
+    pub fn view(&mut self, agent: Option<String>) {
+        self.selected_agent = agent;
+        self.discard_armed = None;
+        self.diff_selected_file = None;
+        self.diff_file_cursor = 0;
+        self.diff_scroll = 0;
+        self.diff_hscroll = 0;
+        self.chat_scroll = 0;
+        self.auto_scroll_chat = true;
+    }
+
+    /// Moves the view one step through main chat and agents, wrapping around.
+    pub fn cycle_view(&mut self, step: isize) {
+        let count = self.agents.len() as isize + 1;
+        let at = self
+            .selected_agent
+            .as_deref()
+            .and_then(|id| self.agents.iter().position(|a| a.id == id))
+            .map_or(0, |i| i as isize + 1);
+        let next = (at + step).rem_euclid(count) as usize;
+        let id = next.checked_sub(1).map(|i| self.agents[i].id.clone());
+        self.view(id);
+    }
+
+    /// Denies every permission request still waiting for `owner`.
+    pub fn deny_permissions(&mut self, owner: Option<&str>) {
+        let (denied, kept): (VecDeque<_>, VecDeque<_>) = std::mem::take(&mut self.permissions)
+            .into_iter()
+            .partition(|p| p.owner.as_deref() == owner);
+        self.permissions = kept;
+        for p in denied {
+            let _ = p.request.reply.send(PermissionDecision::Deny);
+        }
+    }
+
     pub fn select_next_diff_file(&mut self) {
-        if self.git.files.is_empty() {
+        if self.diff_files().is_empty() {
             self.diff_selected_file = None;
             self.diff_file_cursor = 0;
             return;
         }
+        let len = self.diff_files().len();
         let next = match self.diff_selected_file {
-            Some(i) => (i + 1) % self.git.files.len(),
-            None => self.diff_file_cursor.min(self.git.files.len() - 1),
+            Some(i) => (i + 1) % len,
+            None => self.diff_file_cursor.min(len - 1),
         };
         self.diff_file_cursor = next;
         self.diff_selected_file = Some(next);
@@ -636,15 +773,16 @@ impl AppState {
     }
 
     pub fn select_prev_diff_file(&mut self) {
-        if self.git.files.is_empty() {
+        if self.diff_files().is_empty() {
             self.diff_selected_file = None;
             self.diff_file_cursor = 0;
             return;
         }
+        let len = self.diff_files().len();
         let prev = match self.diff_selected_file {
-            Some(0) => self.git.files.len() - 1,
+            Some(0) => len - 1,
             Some(i) => i - 1,
-            None => self.diff_file_cursor.min(self.git.files.len() - 1),
+            None => self.diff_file_cursor.min(len - 1),
         };
         self.diff_file_cursor = prev;
         self.diff_selected_file = Some(prev);
@@ -691,9 +829,7 @@ impl AppState {
         }
 
         // 2. `@file` fuzzy completion on the current whitespace-delimited token
-        let token_start = before
-            .rfind(char::is_whitespace)
-            .map_or(0, |i| i + 1);
+        let token_start = before.rfind(char::is_whitespace).map_or(0, |i| i + 1);
         let token = &before[token_start..];
         if let Some(raw_q) = token.strip_prefix('@') {
             let q = raw_q.to_ascii_lowercase();
@@ -811,14 +947,12 @@ impl AppState {
         self.live_stream_index.clear();
     }
 
-    pub fn active_worker_count(&self) -> usize {
-        self.workers
-            .iter()
-            .filter(|w| w.state == WorkerState::Running)
-            .count()
-    }
-
-    pub fn load_session_turns(&mut self, session: SessionRecord, turns: Vec<TurnRecord>, cost: f64) {
+    pub fn load_session_turns(
+        &mut self,
+        session: SessionRecord,
+        turns: Vec<TurnRecord>,
+        cost: f64,
+    ) {
         self.active_session_id = session.id;
         self.permission_mode = session.permission_mode;
         self.session_cost_usd = cost;
@@ -858,8 +992,7 @@ impl AppState {
             _ => None,
         });
         self.clear_workers();
-        self.chat_scroll = 0;
-        self.auto_scroll_chat = true;
+        self.view(None);
     }
 
     pub fn available_alternatives(&self) -> Vec<ModelTarget> {
@@ -986,28 +1119,25 @@ pub fn build_usage_guide(config: &Config, setup_infos: &[ProviderSetupInfo]) -> 
     };
 
     format!(
-        "Welcome to kern — Multi-Agent CLI Orchestrator\n\
-         {status_line}\n\
+        "kern: {status_line}\n\
          {mode_line}\n\n\
-         Execution Modes (press F2 / Ctrl+O or click top bar to switch):\n\
-           • /multi                              Specialist + quota-balanced routing (claude=code, agy=explore/plan, opencode=quick/free)\n\
-           • /council                            Run agy + claude + opencode IN PARALLEL & synthesize the best answer\n\
-           • /pipeline                           Build with one provider, then auto-review answer + git diff with another\n\
-           • /single [cli[:model]]               Direct single-CLI wrapper (zero routing overhead)\n\n\
-         Commands & Shortcuts:\n\
-           • F2 / Ctrl+O   Interactive Mode, Tier & Model Selector (type-to-filter)\n\
-           • F4 / /tier    Cycle model tier (off -> cheap -> mid -> expensive)\n\
-           • F5 / F6       Toggle Left (Sessions/Limits) or Right (Workers/Diff) pane\n\
-           • F7 / z        Zoom/expand the Git Diff viewer (in Diff: [/] files, w wrap, h/l pan)\n\
-           • F8 / /config  Open config.toml editor (Ctrl+S saves & hot-reloads, Ctrl+E for $EDITOR)\n\
-           • Esc / /stop   Stop active execution immediately (Enter while busy queues a message)\n\
-           • F3 / /mouse   Toggle Mouse Clicks vs Free Text Selection (or hold Shift+drag)\n\
-           • Shift+Tab     Cycle permissions (PLAN read-only -> CODE auto-edit -> YOLO full-auto)\n\
-           • Shift+Enter   New line (also Alt+Enter, Ctrl+J, or end the line with \\)\n\
-           • /copy         Copy latest reply to clipboard  |  /compact  Summarize session history\n\
-           • /setup        CLI install guide               |  /config   Edit config.toml live\n\
-           • @file / /cmd  Fuzzy file & command autocomplete (Tab/Enter to accept)\n\
-           • Drag borders  Resize Left/Center/Right panes with the mouse"
+         Parallel agents (each in its own git worktree)\n\
+           Ctrl+P            run the typed task on a new agent\n\
+           /task [cli] …     same, on a chosen provider\n\
+           Alt+↑ ↓           switch main chat / agents\n\
+           Ctrl+G, /merge    merge the agent into your files\n\
+           /discard          delete the viewed agent\n\n\
+         Modes\n\
+           /multi /council /pipeline /single [cli:model]\n\
+           F2 picker · F4 tier · Shift+Tab permissions\n\n\
+         Keys\n\
+           Enter             send, queues while busy\n\
+           Shift+Enter       newline (also Ctrl+J)\n\
+           Esc               stop\n\
+           F3 · Ctrl+Y       select text · copy last reply\n\
+           F5 F6 · F7        side panels · zoom diff\n\
+           F8 · Tab          settings · move focus\n\
+           @ and /           complete files and commands"
     )
 }
 

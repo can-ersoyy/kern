@@ -170,9 +170,7 @@ impl QuotaManager {
                 }
             }
 
-            let effective_remaining = fractions
-                .into_iter()
-                .reduce(f64::min);
+            let effective_remaining = fractions.into_iter().reduce(f64::min);
 
             let (eligible, ineligible_reason) = if !installed {
                 (false, Some("CLI not installed".to_string()))
@@ -219,12 +217,7 @@ impl QuotaManager {
         statuses
     }
 
-    pub fn record_rate_limit(
-        &self,
-        provider: &str,
-        reason: &str,
-        retry_after_secs: Option<u64>,
-    ) {
+    pub fn record_rate_limit(&self, provider: &str, reason: &str, retry_after_secs: Option<u64>) {
         let secs = retry_after_secs.unwrap_or(self.config.default_rate_limit_cooldown_secs);
         let _ = self.storage.set_cooldown(provider, reason, secs);
     }

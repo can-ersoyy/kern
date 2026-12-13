@@ -1,5 +1,5 @@
 use std::collections::{HashMap, HashSet};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use anyhow::Result;
@@ -8,13 +8,13 @@ use tokio::task::JoinSet;
 
 use crate::config::{Config, EffortLevel, ModelTarget, PermissionMode};
 use crate::git::{
-    apply_worktree_changes, capture_git_snapshot, capture_worktree_changes, create_worktree,
-    is_git_repo_with_head, remove_worktree,
+    capture_git_snapshot, create_worktree, is_git_repo_with_head, merge_worktree, remove_worktree,
+    worktree_cwd, MergeOutcome,
 };
 use crate::orchestrator::context::{prepare_handoff_prompt, prepare_prompt_for_provider};
 use crate::orchestrator::router::{RouteDecision, Subtask};
 use crate::providers::{
-    PermissionTx, ProviderRegistry, ProviderRequest, StreamEvent, TurnOutcome,
+    PermissionTx, ProviderAdapter, ProviderRegistry, ProviderRequest, StreamEvent, TurnOutcome,
 };
 use crate::quota::{ProviderQuotaStatus, QuotaManager};
 use crate::storage::{Storage, UsageStats};
@@ -33,7 +33,6 @@ pub struct WorkerUpdate {
     pub title: String,
     pub provider: String,
     pub model: String,
-    pub read_only: bool,
     pub state: WorkerState,
     pub detail: Option<String>,
 }
@@ -130,10 +129,8 @@ impl Executor {
                 reason: _,
                 routed_by,
             } => {
-                let allow_failover = !matches!(
-                    routed_by.as_str(),
-                    "manual" | "single-mode" | "user-alt"
-                );
+                let allow_failover =
+                    !matches!(routed_by.as_str(), "manual" | "single-mode" | "user-alt");
                 self.execute_single_with_failover(
                     session_id,
                     user_prompt,
@@ -219,7 +216,9 @@ impl Executor {
                 if !candidates
                     .iter()
                     .any(|c| c.provider == t.provider && c.model == t.model)
-                    && quotas.iter().any(|q| q.provider == t.provider && q.eligible)
+                    && quotas
+                        .iter()
+                        .any(|q| q.provider == t.provider && q.eligible)
                 {
                     candidates.push(t.clone());
                 }
@@ -248,7 +247,6 @@ impl Executor {
                 title: "Primary turn".to_string(),
                 provider: target.provider.clone(),
                 model: target.model.clone(),
-                read_only: permission_mode == PermissionMode::Ask,
                 state: WorkerState::Running,
                 detail: None,
             }));
@@ -329,7 +327,6 @@ impl Executor {
                                 title: "Primary turn".to_string(),
                                 provider: target.provider.clone(),
                                 model: target.model.clone(),
-                                read_only: permission_mode == PermissionMode::Ask,
                                 state: WorkerState::Failed,
                                 detail: Some(format!("escalating: {incapable_reason}")),
                             }));
@@ -344,9 +341,9 @@ impl Executor {
                     }
 
                     if let Some(ref sid) = out.native_session_id {
-                        let _ = self
-                            .storage
-                            .set_native_session_id(session_id, &target.provider, sid);
+                        let _ =
+                            self.storage
+                                .set_native_session_id(session_id, &target.provider, sid);
                     }
                     let _ = self.storage.append_turn(
                         session_id,
@@ -369,7 +366,6 @@ impl Executor {
                         title: "Primary turn".to_string(),
                         provider: target.provider.clone(),
                         model: target.model.clone(),
-                        read_only: permission_mode == PermissionMode::Ask,
                         state: WorkerState::Done,
                         detail: Some(format!("{}ms", out.duration_ms)),
                     }));
@@ -397,7 +393,6 @@ impl Executor {
                         title: "Primary turn".to_string(),
                         provider: target.provider.clone(),
                         model: target.model.clone(),
-                        read_only: permission_mode == PermissionMode::Ask,
                         state: WorkerState::Failed,
                         detail: Some("rate limited".to_string()),
                     }));
@@ -419,7 +414,6 @@ impl Executor {
                         title: "Primary turn".to_string(),
                         provider: target.provider.clone(),
                         model: target.model.clone(),
-                        read_only: permission_mode == PermissionMode::Ask,
                         state: WorkerState::Failed,
                         detail: Some(reason.clone()),
                     }));
@@ -442,7 +436,6 @@ impl Executor {
                         title: "Primary turn".to_string(),
                         provider: target.provider.clone(),
                         model: target.model.clone(),
-                        read_only: permission_mode == PermissionMode::Ask,
                         state: WorkerState::Failed,
                         detail: Some(last_error.clone()),
                     }));
@@ -478,321 +471,107 @@ impl Executor {
                 title: st.title.clone(),
                 provider: st.provider.clone(),
                 model: st.model.clone(),
-                read_only: st.read_only,
                 state: WorkerState::Queued,
                 detail: None,
             }));
         }
 
+        // Parallel worktrees only pay off with 2+ edit subtasks in the plan.
+        let edit_count = subtasks.iter().filter(|st| !st.read_only).count();
+        let use_worktrees = edit_count > 1
+            && self.config.parallel_worktrees
+            && is_git_repo_with_head(&workspace).await;
+        // Serializes in-place edits when worktrees are not used. Read-only and worktree
+        // subtasks never wait on it.
+        let workspace_lock = Arc::new(tokio::sync::Mutex::new(()));
+
+        // Event-driven scheduling: one JoinSet for the whole plan. A subtask starts as soon
+        // as its own dependencies finish, not when the slowest subtask of a wave finishes.
         let mut completed_outputs: HashMap<String, String> = HashMap::new();
         let mut completed_ids: HashSet<String> = HashSet::new();
         let mut remaining: Vec<Subtask> = subtasks;
+        let mut join_set: JoinSet<SubtaskFinished> = JoinSet::new();
         let mut total_usage = UsageStats::default();
         let mut total_duration_ms = 0u64;
         let mut combined_sections: Vec<String> = Vec::new();
 
-        while !remaining.is_empty() {
-            // Find all subtasks whose dependencies are satisfied.
-            let (ready, pending): (Vec<Subtask>, Vec<Subtask>) = remaining
+        loop {
+            let (mut ready, pending): (Vec<Subtask>, Vec<Subtask>) = remaining
                 .into_iter()
                 .partition(|st| st.depends_on.iter().all(|d| completed_ids.contains(d)));
-
-            if ready.is_empty() {
-                // Break dependency cycle defensively by running the first pending task.
-                let mut rest = pending;
-                let first = rest.remove(0);
-                remaining = rest;
-                let (out, sec) = self
-                    .run_subtask(
-                        session_id,
-                        &first,
-                        permission_mode,
-                        &workspace,
-                        changed_files,
-                        &completed_outputs,
-                        tx.clone(),
-                    )
-                    .await?;
-                total_usage.add_assign(&out.usage);
-                total_duration_ms += out.duration_ms;
-                completed_ids.insert(first.id.clone());
-                completed_outputs.insert(first.id.clone(), out.final_text);
-                combined_sections.push(sec);
-                continue;
-            }
-
             remaining = pending;
 
-            let (read_only_tasks, edit_tasks): (Vec<Subtask>, Vec<Subtask>) =
-                ready.into_iter().partition(|st| st.read_only);
-
-            // 1. Run all ready read-only subtasks in parallel!
-            if !read_only_tasks.is_empty() {
-                let mut join_set = JoinSet::new();
-                for st in read_only_tasks {
-                    let adapter = self.registry.get(&st.provider);
-                    let storage = self.storage.clone();
-                    let sid = session_id.to_string();
-                    let ws = workspace.clone();
-                    let tx_c = tx.clone();
-                    let upstream = build_upstream_context(&st, &completed_outputs);
-                    let changed = changed_files.to_vec();
-                    let handoff_turns = self.config.handoff_recent_turns;
-
-                    join_set.spawn(async move {
-                        let _ = tx_c.send(ExecEvent::Worker(WorkerUpdate {
-                            worker_id: st.id.clone(),
-                            title: st.title.clone(),
-                            provider: st.provider.clone(),
-                            model: st.model.clone(),
-                            read_only: true,
-                            state: WorkerState::Running,
-                            detail: None,
-                        }));
-
-                        let Some(adapter) = adapter else {
-                            return (
-                                st,
-                                TurnOutcome {
-                                    error_message: Some("Provider not found".into()),
-                                    ..Default::default()
-                                },
-                            );
-                        };
-
-                        let full_prompt = if upstream.is_empty() {
-                            st.prompt.clone()
-                        } else {
-                            format!("{upstream}\n\nSubtask:\n{}", st.prompt)
-                        };
-                        let prepared = prepare_prompt_for_provider(
-                            &storage,
-                            &sid,
-                            &st.provider,
-                            &full_prompt,
-                            &changed,
-                            handoff_turns,
-                        );
-
-                        let (stx, mut srx) = mpsc::unbounded_channel();
-                        let fwd = tx_c.clone();
-                        let fwd_handle = tokio::spawn(async move {
-                            while let Some(ev) = srx.recv().await {
-                                let _ = fwd.send(ExecEvent::Stream(ev));
-                            }
-                        });
-
-                        let req = ProviderRequest {
-                            prompt: prepared.prompt,
-                            model: st.model.clone(),
-                            effort: st.effort,
-                            permission_mode: PermissionMode::Ask,
-                            workspace: ws,
-                            native_session_id: None,
-                            allowed_tools: Vec::new(),
-                            sandbox: false,
-                            permission_tx: None,
-                        };
-                        let out = adapter
-                            .run_turn(&st.id, req, stx)
-                            .await
-                            .unwrap_or_else(|e| TurnOutcome {
-                                error_message: Some(e.to_string()),
-                                ..Default::default()
-                            });
-                        let _ = fwd_handle.await;
-
-                        let _ = storage.record_usage(&st.provider, &st.model, Some(&sid), &out.usage);
-                        let _ = tx_c.send(ExecEvent::Worker(WorkerUpdate {
-                            worker_id: st.id.clone(),
-                            title: st.title.clone(),
-                            provider: st.provider.clone(),
-                            model: st.model.clone(),
-                            read_only: true,
-                            state: if out.error_message.is_none() {
-                                WorkerState::Done
-                            } else {
-                                WorkerState::Failed
-                            },
-                            detail: out
-                                .error_message
-                                .clone()
-                                .or_else(|| Some(format!("{}ms", out.duration_ms))),
-                        }));
-                        (st, out)
-                    });
-                }
-
-                while let Some(Ok((st, out))) = join_set.join_next().await {
-                    total_usage.add_assign(&out.usage);
-                    total_duration_ms += out.duration_ms;
-                    combined_sections.push(format!(
-                        "### {} ({}:{})\n{}",
-                        st.title, st.provider, st.model, out.final_text
-                    ));
-                    completed_ids.insert(st.id.clone());
-                    completed_outputs.insert(st.id.clone(), out.final_text);
-                }
+            if ready.is_empty() && join_set.is_empty() && !remaining.is_empty() {
+                // Dependency cycle: break it defensively by running the first pending subtask.
+                ready.push(remaining.remove(0));
             }
 
-            // 2. Run ready file-editing subtasks: in parallel via isolated git worktrees when
-            //    multiple independent edit tasks are ready, or directly when only one is ready.
-            if edit_tasks.len() > 1
-                && self.config.parallel_worktrees
-                && is_git_repo_with_head(&workspace).await
-            {
-                let mut join_set = JoinSet::new();
-                for st in edit_tasks {
-                    let adapter = self.registry.get(&st.provider);
-                    let storage = self.storage.clone();
-                    let sid = session_id.to_string();
-                    let ws = workspace.clone();
-                    let tx_c = tx.clone();
-                    let upstream = build_upstream_context(&st, &completed_outputs);
-                    let changed = changed_files.to_vec();
-                    let handoff_turns = self.config.handoff_recent_turns;
-                    let allowed_tools = self.config.allowed_tools.clone();
-                    let sandbox = self.config.sandbox;
-                    let perm_tx = self.permission_tx.clone();
+            for st in ready {
+                let job = SubtaskJob {
+                    adapter: self.registry.get(&st.provider),
+                    storage: self.storage.clone(),
+                    session_id: session_id.to_string(),
+                    workspace: workspace.clone(),
+                    changed_files: changed_files.to_vec(),
+                    upstream: build_upstream_context(&st, &completed_outputs),
+                    permission_mode,
+                    handoff_turns: self.config.handoff_recent_turns,
+                    allowed_tools: self.config.allowed_tools.clone(),
+                    sandbox: self.config.sandbox,
+                    permission_tx: self.permission_tx.clone(),
+                    use_worktrees,
+                    workspace_lock: workspace_lock.clone(),
+                    tx: tx.clone(),
+                };
+                join_set.spawn(run_subtask_job(job, st));
+            }
 
-                    join_set.spawn(async move {
-                        let _ = tx_c.send(ExecEvent::Worker(WorkerUpdate {
-                            worker_id: st.id.clone(),
-                            title: format!("{} [worktree]", st.title),
-                            provider: st.provider.clone(),
-                            model: st.model.clone(),
-                            read_only: false,
-                            state: WorkerState::Running,
-                            detail: Some("creating worktree".into()),
-                        }));
+            // Wait for the next subtask to finish, then re-evaluate what is ready.
+            let Some(joined) = join_set.join_next().await else {
+                break;
+            };
+            let Ok(fin) = joined else {
+                // A panicked subtask never reports completion; its dependents are released by
+                // the cycle breaker above so the plan still terminates.
+                continue;
+            };
 
-                        let Some(adapter) = adapter else {
-                            return (
-                                st,
-                                TurnOutcome {
-                                    error_message: Some("Provider not found".into()),
-                                    ..Default::default()
-                                },
-                                None,
-                            );
-                        };
-
-                        let wt_path = match create_worktree(&ws, &st.id).await {
-                            Ok(p) => p,
-                            Err(e) => {
-                                return (
-                                    st,
-                                    TurnOutcome {
-                                        error_message: Some(format!("Worktree setup failed: {e}")),
-                                        ..Default::default()
-                                    },
-                                    None,
-                                );
-                            }
-                        };
-
-                        let full_prompt = if upstream.is_empty() {
-                            st.prompt.clone()
-                        } else {
-                            format!("{upstream}\n\nSubtask:\n{}", st.prompt)
-                        };
-                        let prepared = prepare_prompt_for_provider(
-                            &storage,
-                            &sid,
-                            &st.provider,
-                            &full_prompt,
-                            &changed,
-                            handoff_turns,
-                        );
-
-                        let (stx, mut srx) = mpsc::unbounded_channel();
-                        let fwd = tx_c.clone();
-                        let fwd_handle = tokio::spawn(async move {
-                            while let Some(ev) = srx.recv().await {
-                                let _ = fwd.send(ExecEvent::Stream(ev));
-                            }
-                        });
-
-                        let req = ProviderRequest {
-                            prompt: prepared.prompt,
-                            model: st.model.clone(),
-                            effort: st.effort,
-                            permission_mode,
-                            workspace: wt_path.clone(),
-                            native_session_id: None,
-                            allowed_tools,
-                            sandbox,
-                            permission_tx: perm_tx,
-                        };
-                        let out = adapter
-                            .run_turn(&st.id, req, stx)
-                            .await
-                            .unwrap_or_else(|e| TurnOutcome {
-                                error_message: Some(e.to_string()),
-                                ..Default::default()
-                            });
-                        let _ = fwd_handle.await;
-
-                        let changes = capture_worktree_changes(&wt_path).await.ok();
-                        remove_worktree(&ws, &wt_path).await;
-
-                        let _ = storage.record_usage(&st.provider, &st.model, Some(&sid), &out.usage);
-                        let _ = tx_c.send(ExecEvent::Worker(WorkerUpdate {
-                            worker_id: st.id.clone(),
-                            title: format!("{} [worktree]", st.title),
-                            provider: st.provider.clone(),
-                            model: st.model.clone(),
-                            read_only: false,
-                            state: if out.error_message.is_none() {
-                                WorkerState::Done
-                            } else {
-                                WorkerState::Failed
-                            },
-                            detail: out
-                                .error_message
-                                .clone()
-                                .or_else(|| Some(format!("{}ms", out.duration_ms))),
-                        }));
-                        (st, out, changes)
-                    });
-                }
-
-                while let Some(Ok((st, out, changes))) = join_set.join_next().await {
-                    total_usage.add_assign(&out.usage);
-                    total_duration_ms = total_duration_ms.max(out.duration_ms);
-                    let mut merge_note = String::new();
-                    if let Some(ch) = changes {
-                        if let Err(e) = apply_worktree_changes(&workspace, &ch).await {
-                            merge_note = format!("\n\n[worktree merge warning: {e}]");
-                        }
+            total_usage.add_assign(&fin.out.usage);
+            total_duration_ms += fin.out.duration_ms;
+            let mut merge_note = String::new();
+            if let Some((wt_path, base)) = &fin.worktree_at {
+                // Merges happen here, one at a time. A failed merge keeps the worktree so
+                // the subtask's work is not lost.
+                match merge_worktree(&workspace, base, wt_path).await {
+                    Ok(MergeOutcome::Applied | MergeOutcome::NoChanges) => {
+                        remove_worktree(&workspace, wt_path).await;
                     }
-                    combined_sections.push(format!(
-                        "### {} ({}:{} [worktree])\n{}{merge_note}",
-                        st.title, st.provider, st.model, out.final_text
-                    ));
-                    completed_ids.insert(st.id.clone());
-                    completed_outputs.insert(st.id.clone(), out.final_text);
-                }
-            } else {
-                for st in edit_tasks {
-                    let (out, sec) = self
-                        .run_subtask(
-                            session_id,
-                            &st,
-                            permission_mode,
-                            &workspace,
-                            changed_files,
-                            &completed_outputs,
-                            tx.clone(),
-                        )
-                        .await?;
-                    total_usage.add_assign(&out.usage);
-                    total_duration_ms += out.duration_ms;
-                    completed_ids.insert(st.id.clone());
-                    completed_outputs.insert(st.id.clone(), out.final_text);
-                    combined_sections.push(sec);
+                    Ok(MergeOutcome::Conflicts(files)) => {
+                        merge_note = format!(
+                            "\n\n[merge conflict in {}; changes kept in {}]",
+                            files.join(", "),
+                            wt_path.display()
+                        );
+                    }
+                    Err(e) => {
+                        merge_note = format!(
+                            "\n\n[worktree merge failed: {e}; changes kept in {}]",
+                            wt_path.display()
+                        );
+                    }
                 }
             }
+            let heading = if fin.worktree {
+                format!(
+                    "{} ({}:{} [worktree])",
+                    fin.st.title, fin.st.provider, fin.st.model
+                )
+            } else {
+                format!("{} ({}:{})", fin.st.title, fin.st.provider, fin.st.model)
+            };
+            combined_sections.push(format!("### {heading}\n{}{merge_note}", fin.out.final_text));
+            completed_ids.insert(fin.st.id.clone());
+            completed_outputs.insert(fin.st.id.clone(), fin.out.final_text);
         }
 
         let final_text = combined_sections.join("\n\n");
@@ -818,121 +597,6 @@ impl Executor {
     }
 
     #[allow(clippy::too_many_arguments)]
-    async fn run_subtask(
-        &self,
-        session_id: &str,
-        st: &Subtask,
-        permission_mode: PermissionMode,
-        workspace: &Path,
-        changed_files: &[String],
-        completed_outputs: &HashMap<String, String>,
-        tx: mpsc::UnboundedSender<ExecEvent>,
-    ) -> Result<(TurnOutcome, String)> {
-        let _ = tx.send(ExecEvent::Worker(WorkerUpdate {
-            worker_id: st.id.clone(),
-            title: st.title.clone(),
-            provider: st.provider.clone(),
-            model: st.model.clone(),
-            read_only: st.read_only,
-            state: WorkerState::Running,
-            detail: None,
-        }));
-
-        let Some(adapter) = self.registry.get(&st.provider) else {
-            let err = format!("Provider '{}' not registered", st.provider);
-            let _ = tx.send(ExecEvent::Worker(WorkerUpdate {
-                worker_id: st.id.clone(),
-                title: st.title.clone(),
-                provider: st.provider.clone(),
-                model: st.model.clone(),
-                read_only: st.read_only,
-                state: WorkerState::Failed,
-                detail: Some(err.clone()),
-            }));
-            return Ok((
-                TurnOutcome {
-                    error_message: Some(err.clone()),
-                    ..Default::default()
-                },
-                format!("### {} (FAILED)\n{err}", st.title),
-            ));
-        };
-
-        let upstream = build_upstream_context(st, completed_outputs);
-        let full_prompt = if upstream.is_empty() {
-            st.prompt.clone()
-        } else {
-            format!("{upstream}\n\nSubtask:\n{}", st.prompt)
-        };
-        let prepared = prepare_prompt_for_provider(
-            &self.storage,
-            session_id,
-            &st.provider,
-            &full_prompt,
-            changed_files,
-            self.config.handoff_recent_turns,
-        );
-
-        let (stx, mut srx) = mpsc::unbounded_channel();
-        let fwd = tx.clone();
-        let fwd_handle = tokio::spawn(async move {
-            while let Some(ev) = srx.recv().await {
-                let _ = fwd.send(ExecEvent::Stream(ev));
-            }
-        });
-
-        let eff_mode = if st.read_only {
-            PermissionMode::Ask
-        } else {
-            permission_mode
-        };
-
-        let req = self.make_request(
-            prepared.prompt,
-            st.model.clone(),
-            st.effort,
-            eff_mode,
-            workspace.to_path_buf(),
-            None,
-        );
-
-        let out = adapter
-            .run_turn(&st.id, req, stx)
-            .await
-            .unwrap_or_else(|e| TurnOutcome {
-                error_message: Some(e.to_string()),
-                ..Default::default()
-            });
-        let _ = fwd_handle.await;
-
-        let _ = self
-            .storage
-            .record_usage(&st.provider, &st.model, Some(session_id), &out.usage);
-
-        let _ = tx.send(ExecEvent::Worker(WorkerUpdate {
-            worker_id: st.id.clone(),
-            title: st.title.clone(),
-            provider: st.provider.clone(),
-            model: st.model.clone(),
-            read_only: st.read_only,
-            state: if out.error_message.is_none() {
-                WorkerState::Done
-            } else {
-                WorkerState::Failed
-            },
-            detail: out
-                .error_message
-                .clone()
-                .or_else(|| Some(format!("{}ms", out.duration_ms))),
-        }));
-
-        let section = format!(
-            "### {} ({}:{})\n{}",
-            st.title, st.provider, st.model, out.final_text
-        );
-        Ok((out, section))
-    }
-
     #[allow(clippy::too_many_arguments)]
     async fn execute_council(
         &self,
@@ -953,7 +617,6 @@ impl Executor {
                 title: format!("Council: {}", target.provider),
                 provider: target.provider.clone(),
                 model: target.model.clone(),
-                read_only: true,
                 state: WorkerState::Running,
                 detail: None,
             }));
@@ -1017,14 +680,17 @@ impl Executor {
                     });
                 let _ = fwd_handle.await;
 
-                let _ =
-                    storage.record_usage(&target_c.provider, &target_c.model, Some(&sid), &out.usage);
+                let _ = storage.record_usage(
+                    &target_c.provider,
+                    &target_c.model,
+                    Some(&sid),
+                    &out.usage,
+                );
                 let _ = tx_c.send(ExecEvent::Worker(WorkerUpdate {
                     worker_id: worker_id.clone(),
                     title: format!("Council: {}", target_c.provider),
                     provider: target_c.provider.clone(),
                     model: target_c.model.clone(),
-                    read_only: true,
                     state: if out.error_message.is_none() {
                         WorkerState::Done
                     } else {
@@ -1079,7 +745,6 @@ impl Executor {
                         title: "Council Synthesis".to_string(),
                         provider: synth.provider.clone(),
                         model: synth.model.clone(),
-                        read_only: true,
                         state: WorkerState::Running,
                         detail: None,
                     }));
@@ -1122,7 +787,6 @@ impl Executor {
                             title: "Council Synthesis".to_string(),
                             provider: synth.provider.clone(),
                             model: synth.model.clone(),
-                            read_only: true,
                             state: if out.error_message.is_none() {
                                 WorkerState::Done
                             } else {
@@ -1187,7 +851,6 @@ impl Executor {
             title: "1. Build".to_string(),
             provider: builder.provider.clone(),
             model: builder.model.clone(),
-            read_only: permission_mode == PermissionMode::Ask,
             state: WorkerState::Running,
             detail: None,
         }));
@@ -1197,7 +860,6 @@ impl Executor {
             title: "2. Cross-Review".to_string(),
             provider: reviewer.provider.clone(),
             model: reviewer.model.clone(),
-            read_only: true,
             state: WorkerState::Queued,
             detail: None,
         }));
@@ -1257,7 +919,6 @@ impl Executor {
             title: "1. Build".to_string(),
             provider: builder.provider.clone(),
             model: builder.model.clone(),
-            read_only: permission_mode == PermissionMode::Ask,
             state: if build_out.error_message.is_none() {
                 WorkerState::Done
             } else {
@@ -1277,7 +938,6 @@ impl Executor {
             title: "2. Cross-Review".to_string(),
             provider: reviewer.provider.clone(),
             model: reviewer.model.clone(),
-            read_only: true,
             state: WorkerState::Running,
             detail: None,
         }));
@@ -1347,7 +1007,6 @@ impl Executor {
                 title: "2. Cross-Review".to_string(),
                 provider: reviewer.provider.clone(),
                 model: reviewer.model.clone(),
-                read_only: true,
                 state: if rev_out.error_message.is_none() {
                     WorkerState::Done
                 } else {
@@ -1413,6 +1072,179 @@ fn looks_incapable_or_empty(out: &TurnOutcome) -> Option<&'static str> {
         return Some("model reported it lacks file/tool capability");
     }
     None
+}
+
+/// Owned inputs for one subtask, so it can run inside a `JoinSet` task.
+struct SubtaskJob {
+    adapter: Option<Arc<dyn ProviderAdapter>>,
+    storage: Storage,
+    session_id: String,
+    workspace: PathBuf,
+    changed_files: Vec<String>,
+    upstream: String,
+    permission_mode: PermissionMode,
+    handoff_turns: usize,
+    allowed_tools: Vec<String>,
+    sandbox: bool,
+    permission_tx: Option<PermissionTx>,
+    use_worktrees: bool,
+    workspace_lock: Arc<tokio::sync::Mutex<()>>,
+    tx: mpsc::UnboundedSender<ExecEvent>,
+}
+
+struct SubtaskFinished {
+    st: Subtask,
+    out: TurnOutcome,
+    worktree: bool,
+    /// Worktree path and the snapshot it started from, still waiting to be merged.
+    worktree_at: Option<(PathBuf, String)>,
+}
+
+/// Runs one subtask end to end: provider turn, usage ledger, and worker status events.
+async fn run_subtask_job(job: SubtaskJob, st: Subtask) -> SubtaskFinished {
+    let SubtaskJob {
+        adapter,
+        storage,
+        session_id,
+        workspace,
+        changed_files,
+        upstream,
+        permission_mode,
+        handoff_turns,
+        allowed_tools,
+        sandbox,
+        permission_tx,
+        use_worktrees,
+        workspace_lock,
+        tx,
+    } = job;
+
+    // Read-only subtasks always run in the workspace in plan mode.
+    let worktree = use_worktrees && !st.read_only;
+    let send = |state: WorkerState, detail: Option<String>| {
+        let _ = tx.send(ExecEvent::Worker(WorkerUpdate {
+            worker_id: st.id.clone(),
+            title: if worktree {
+                format!("{} [worktree]", st.title)
+            } else {
+                st.title.clone()
+            },
+            provider: st.provider.clone(),
+            model: st.model.clone(),
+            state,
+            detail,
+        }));
+    };
+    let failed = |err: String| SubtaskFinished {
+        st: st.clone(),
+        out: TurnOutcome {
+            error_message: Some(err),
+            ..Default::default()
+        },
+        worktree,
+        worktree_at: None,
+    };
+
+    send(
+        WorkerState::Running,
+        if worktree {
+            Some("creating worktree".into())
+        } else {
+            None
+        },
+    );
+
+    let Some(adapter) = adapter else {
+        let err = format!("Provider '{}' not registered", st.provider);
+        send(WorkerState::Failed, Some(err.clone()));
+        return failed(err);
+    };
+
+    let wt = if worktree {
+        match create_worktree(&workspace, &st.id).await {
+            Ok(p) => Some(p),
+            Err(e) => {
+                let err = format!("Worktree setup failed: {e}");
+                send(WorkerState::Failed, Some(err.clone()));
+                return failed(err);
+            }
+        }
+    } else {
+        None
+    };
+
+    // In-place edits hold the workspace lock for the whole turn.
+    let _edit_guard = if !st.read_only && wt.is_none() {
+        Some(workspace_lock.lock().await)
+    } else {
+        None
+    };
+
+    let full_prompt = if upstream.is_empty() {
+        st.prompt.clone()
+    } else {
+        format!("{upstream}\n\nSubtask:\n{}", st.prompt)
+    };
+    let prepared = prepare_prompt_for_provider(
+        &storage,
+        &session_id,
+        &st.provider,
+        &full_prompt,
+        &changed_files,
+        handoff_turns,
+    );
+
+    let (stx, mut srx) = mpsc::unbounded_channel();
+    let fwd = tx.clone();
+    let fwd_handle = tokio::spawn(async move {
+        while let Some(ev) = srx.recv().await {
+            let _ = fwd.send(ExecEvent::Stream(ev));
+        }
+    });
+
+    let (run_dir, eff_mode) = match &wt {
+        Some((p, _)) => (worktree_cwd(&workspace, p).await, permission_mode),
+        None if st.read_only => (workspace.clone(), PermissionMode::Ask),
+        None => (workspace.clone(), permission_mode),
+    };
+    let req = ProviderRequest {
+        prompt: prepared.prompt,
+        model: st.model.clone(),
+        effort: st.effort,
+        permission_mode: eff_mode,
+        workspace: run_dir,
+        native_session_id: None,
+        allowed_tools,
+        sandbox,
+        permission_tx,
+    };
+    let out = adapter
+        .run_turn(&st.id, req, stx)
+        .await
+        .unwrap_or_else(|e| TurnOutcome {
+            error_message: Some(e.to_string()),
+            ..Default::default()
+        });
+    let _ = fwd_handle.await;
+
+    let _ = storage.record_usage(&st.provider, &st.model, Some(&session_id), &out.usage);
+    send(
+        if out.error_message.is_none() {
+            WorkerState::Done
+        } else {
+            WorkerState::Failed
+        },
+        out.error_message
+            .clone()
+            .or_else(|| Some(format!("{}ms", out.duration_ms))),
+    );
+
+    SubtaskFinished {
+        st,
+        out,
+        worktree,
+        worktree_at: wt,
+    }
 }
 
 fn build_upstream_context(st: &Subtask, completed: &HashMap<String, String>) -> String {

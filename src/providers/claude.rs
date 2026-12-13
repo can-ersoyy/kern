@@ -92,14 +92,27 @@ pub fn parse_claude_stream_line(
                             .and_then(|s| s.as_str())
                             .unwrap_or("tool")
                             .to_string();
+                        // The argument people want to see; the raw JSON only as a fallback.
                         let summary = block
                             .get("input")
-                            .map(|i| i.to_string())
+                            .map(|i| {
+                                [
+                                    "command",
+                                    "file_path",
+                                    "path",
+                                    "pattern",
+                                    "url",
+                                    "description",
+                                ]
+                                .iter()
+                                .find_map(|k| i.get(*k).and_then(Value::as_str))
+                                .map_or_else(|| i.to_string(), str::to_string)
+                            })
                             .unwrap_or_default();
                         events.push(StreamEvent::ToolActivity {
                             worker_id: worker_id.to_string(),
                             name,
-                            summary: summary.chars().take(120).collect(),
+                            summary: summary.chars().take(400).collect(),
                         });
                     } else if btype == "text" && outcome.final_text.is_empty() {
                         if let Some(text) = block.get("text").and_then(|s| s.as_str()) {
@@ -253,7 +266,10 @@ impl ProviderAdapter for ClaudeAdapter {
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped());
         } else {
-            cmd.arg(&req.prompt)
+            // `--` keeps the variadic `--allowed-tools` from swallowing the prompt, and a
+            // prompt that starts with `-` from being read as a flag.
+            cmd.arg("--")
+                .arg(&req.prompt)
                 .kill_on_drop(true)
                 .stdin(Stdio::null())
                 .stdout(Stdio::piped())
@@ -315,11 +331,8 @@ impl ProviderAdapter for ClaudeAdapter {
                         PermissionDecision::Deny
                     };
                     if let Some(ref mut stdin) = child_stdin {
-                        let resp_line = format_claude_control_response(
-                            &request_id,
-                            decision,
-                            &raw_input,
-                        );
+                        let resp_line =
+                            format_claude_control_response(&request_id, decision, &raw_input);
                         let _ = stdin.write_all(resp_line.as_bytes()).await;
                         let _ = stdin.flush().await;
                     }
@@ -329,7 +342,11 @@ impl ProviderAdapter for ClaudeAdapter {
 
             let is_result = serde_json::from_str::<Value>(&line)
                 .ok()
-                .and_then(|v| v.get("type").and_then(|t| t.as_str()).map(|s| s == "result"))
+                .and_then(|v| {
+                    v.get("type")
+                        .and_then(|t| t.as_str())
+                        .map(|s| s == "result")
+                })
                 .unwrap_or(false);
 
             for ev in parse_claude_stream_line(&line, worker_id, &mut outcome) {

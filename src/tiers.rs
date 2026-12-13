@@ -339,7 +339,9 @@ impl Config {
             };
             out.push_str(&format!("  {name}: {models}\n"));
         }
-        out.push_str("Usage: /tier <name|off> (F4 cycles). Edit [model_tiers] in the config to change.");
+        out.push_str(
+            "Usage: /tier <name|off> (F4 cycles). Edit [model_tiers] in the config to change.",
+        );
         out
     }
 }
@@ -365,7 +367,10 @@ mod tests {
     #[test]
     fn glob_and_natural_order() {
         assert!(glob_match("*hydrogen*", "gemini-4-hydrogen-low"));
-        assert!(glob_match("opencode/*free*", "opencode/muse-ember-1.1-free"));
+        assert!(glob_match(
+            "opencode/*free*",
+            "opencode/muse-ember-1.1-free"
+        ));
         assert!(!glob_match("haiku", "sonnet"));
         assert_eq!(natural_cmp("gemini-10", "gemini-9"), Ordering::Greater);
     }
@@ -379,12 +384,22 @@ mod tests {
             "gemini-5-neon-high",
         ]);
         let cfg = with_tier("cheap").scoped(&found).unwrap();
-        let agy = |v: &[ModelTarget]| v.iter().find(|t| t.provider == "agy").unwrap().model.clone();
+        let agy = |v: &[ModelTarget]| {
+            v.iter()
+                .find(|t| t.provider == "agy")
+                .unwrap()
+                .model
+                .clone()
+        };
         assert_eq!(agy(&cfg.tiers.low), "gemini-5-hydrogen-low");
         assert_eq!(agy(&cfg.tiers.high), "gemini-5-hydrogen-high");
-        assert_eq!(cfg.clamp("claude", "opus", EffortLevel::High).model, "haiku");
         assert_eq!(
-            cfg.clamp("agy", "gemini-5-neon-high", EffortLevel::Low).model,
+            cfg.clamp("claude", "opus", EffortLevel::High).model,
+            "haiku"
+        );
+        assert_eq!(
+            cfg.clamp("agy", "gemini-5-neon-high", EffortLevel::Low)
+                .model,
             "gemini-5-hydrogen-low"
         );
     }
@@ -400,12 +415,7 @@ mod tests {
             .unwrap();
         assert!(cfg.tiers.low.iter().all(|t| t.provider != "opencode"));
         assert!(!cfg.providers["opencode"].enabled);
-        let agy_deep = cfg
-            .tiers
-            .deep
-            .iter()
-            .find(|t| t.provider == "agy")
-            .unwrap();
+        let agy_deep = cfg.tiers.deep.iter().find(|t| t.provider == "agy").unwrap();
         assert_eq!(agy_deep.model, "gemini-4-neon-xhigh");
         assert!(with_tier("nope").scoped(&[]).is_err());
     }

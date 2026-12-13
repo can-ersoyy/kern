@@ -162,12 +162,15 @@ pub fn pick_opencode_free_model(models: &[String]) -> Option<String> {
 }
 
 /// Builds a smart default `Config` using live CLI detection and model lists.
+/// Only the detected pieces (providers, router, tiers) are rebuilt; everything else in
+/// `base` is kept.
 pub fn build_auto_config(
+    base: &Config,
     infos: &[ProviderSetupInfo],
     agy_models: &[String],
     opencode_models: &[String],
 ) -> Config {
-    let mut cfg = Config::default();
+    let mut cfg = base.clone();
 
     for info in infos {
         if let Some(p) = cfg.providers.get_mut(info.name) {
