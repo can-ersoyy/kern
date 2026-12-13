@@ -1,0 +1,639 @@
+use std::collections::{HashMap, VecDeque};
+use std::path::PathBuf;
+use std::time::Instant;
+
+use ratatui::layout::Rect;
+use tokio::task::AbortHandle;
+
+use crate::config::{Config, EffortLevel, ModelTarget, PermissionMode, RoutingMode};
+use crate::git::GitSnapshot;
+use crate::orchestrator::executor::{WorkerState, WorkerUpdate};
+use crate::orchestrator::router::RouteDecision;
+use crate::quota::ProviderQuotaStatus;
+use crate::setup::ProviderSetupInfo;
+use crate::storage::{SessionRecord, TurnRecord, UsageStats};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FocusPane {
+    Center,
+    Left,
+    Right,
+}
+
+impl FocusPane {
+    pub fn next(self) -> Self {
+        match self {
+            Self::Center => Self::Left,
+            Self::Left => Self::Right,
+            Self::Right => Self::Center,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Center => "Chat",
+            Self::Left => "Sessions/Quotas",
+            Self::Right => "Diff/Workers",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub enum ChatEntryKind {
+    User,
+    Assistant {
+        provider: String,
+        model: String,
+        usage: Option<UsageStats>,
+    },
+    System,
+    Tool {
+        name: String,
+    },
+    Error,
+}
+
+#[derive(Debug, Clone)]
+pub struct ChatEntry {
+    pub kind: ChatEntryKind,
+    pub text: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct PendingPlan {
+    pub user_prompt: String,
+    pub decision: RouteDecision,
+    pub consent_reason: String,
+    pub alternatives: Vec<ModelTarget>,
+    /// `0` = accept router's proposed decision; `1..=alternatives.len()` = pick that alternative model.
+    pub selected_option: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DividerDrag {
+    LeftCenter,
+    CenterRight,
+}
+
+#[derive(Debug, Clone)]
+pub struct LiveWorkerStream {
+    #[allow(dead_code)]
+    pub worker_id: String,
+    pub title: String,
+    pub provider: String,
+    pub model: String,
+    pub text: String,
+    pub thinking_chars: usize,
+    pub state: WorkerState,
+    pub detail: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct SetupWizardState {
+    pub open: bool,
+    /// 0 = CLI check & install guide, 1 = Execution & Permission mode, 2 = Router & Consent rules
+    pub step: usize,
+    pub routing_mode: RoutingMode,
+    pub permission_mode: PermissionMode,
+    pub router_candidates: Vec<ModelTarget>,
+    pub selected_router_idx: usize,
+    pub confirm_model_switch: bool,
+    pub confirm_expensive: bool,
+    pub confirm_multi_cli: bool,
+}
+
+impl SetupWizardState {
+    pub fn from_config(config: &Config, open: bool) -> Self {
+        let router_candidates = config.router.candidates();
+        Self {
+            open,
+            step: 0,
+            routing_mode: config.routing_mode,
+            permission_mode: config.default_mode,
+            router_candidates,
+            selected_router_idx: 0,
+            confirm_model_switch: config.router.confirm_model_switch,
+            confirm_expensive: config.router.confirm_expensive,
+            confirm_multi_cli: config.router.confirm_multi_cli,
+        }
+    }
+
+    pub fn refresh_router_candidates(&mut self, discovered: &[ModelTarget]) {
+        let agy_models: Vec<String> = discovered
+            .iter()
+            .filter(|t| t.provider == "agy")
+            .map(|t| t.model.clone())
+            .collect();
+        let oc_models: Vec<String> = discovered
+            .iter()
+            .filter(|t| t.provider == "opencode")
+            .map(|t| t.model.clone())
+            .collect();
+        let agy_best = crate::setup::pick_cheapest_agy_medium(&agy_models);
+        let oc_free = crate::setup::pick_opencode_free_model(&oc_models)
+            .unwrap_or_else(|| "opencode/muse-ember-1.1-free".to_string());
+        self.router_candidates = vec![
+            ModelTarget::new("agy", agy_best, EffortLevel::Medium),
+            ModelTarget::new("opencode", oc_free, EffortLevel::Medium),
+            ModelTarget::new("claude", "haiku", EffortLevel::Low),
+        ];
+        self.selected_router_idx = self
+            .selected_router_idx
+            .min(self.router_candidates.len().saturating_sub(1));
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct ModePickerState {
+    pub open: bool,
+    pub routing_mode: RoutingMode,
+    pub permission_mode: PermissionMode,
+    pub all_targets: Vec<ModelTarget>,
+    pub filter: String,
+    pub selected_target_idx: usize,
+}
+
+impl ModePickerState {
+    pub fn from_config(
+        config: &Config,
+        permission_mode: PermissionMode,
+        discovered: &[ModelTarget],
+    ) -> Self {
+        let mut all_targets: Vec<ModelTarget> = Vec::new();
+        let mut push_unique = |t: ModelTarget| {
+            if !all_targets
+                .iter()
+                .any(|x| x.provider == t.provider && x.model == t.model)
+            {
+                all_targets.push(t);
+            }
+        };
+
+        push_unique(config.single_target.clone());
+        for level in [
+            EffortLevel::Low,
+            EffortLevel::Medium,
+            EffortLevel::High,
+            EffortLevel::Deep,
+        ] {
+            for t in config.tiers.targets_for(level) {
+                push_unique(t.clone());
+            }
+        }
+        for (name, pcfg) in &config.providers {
+            if pcfg.enabled {
+                push_unique(ModelTarget::new(
+                    name,
+                    &pcfg.default_model,
+                    EffortLevel::Medium,
+                ));
+            }
+        }
+        for t in discovered {
+            push_unique(t.clone());
+        }
+
+        let selected_target_idx = all_targets
+            .iter()
+            .position(|t| {
+                t.provider == config.single_target.provider && t.model == config.single_target.model
+            })
+            .unwrap_or(0);
+
+        Self {
+            open: false,
+            routing_mode: config.routing_mode,
+            permission_mode,
+            all_targets,
+            filter: String::new(),
+            selected_target_idx,
+        }
+    }
+
+    pub fn filtered_targets(&self) -> Vec<&ModelTarget> {
+        let q = self.filter.trim().to_ascii_lowercase();
+        if q.is_empty() {
+            return self.all_targets.iter().collect();
+        }
+        self.all_targets
+            .iter()
+            .filter(|t| t.display_id().to_ascii_lowercase().contains(&q))
+            .collect()
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct UiRegions {
+    pub top_bar: Rect,
+    pub body_area: Rect,
+    pub left_pane: Rect,
+    pub center_pane: Rect,
+    pub right_pane: Rect,
+    pub sessions_pane: Rect,
+    pub quotas_pane: Rect,
+    pub chat_pane: Rect,
+    pub input_pane: Rect,
+    pub workers_pane: Rect,
+    pub diff_pane: Rect,
+    pub mode_modal: Rect,
+    pub mode_routing_row: Rect,
+    pub mode_perm_row: Rect,
+    pub mode_list_pane: Rect,
+    pub consent_modal: Rect,
+    pub consent_list_pane: Rect,
+}
+
+impl UiRegions {
+    pub fn contains(rect: Rect, col: u16, row: u16) -> bool {
+        col >= rect.x
+            && col < rect.x.saturating_add(rect.width)
+            && row >= rect.y
+            && row < rect.y.saturating_add(rect.height)
+    }
+}
+
+pub struct AppState {
+    pub workspace: PathBuf,
+    pub config: Config,
+    pub focus: FocusPane,
+    pub sessions: Vec<SessionRecord>,
+    pub active_session_idx: usize,
+    pub active_session_id: String,
+    pub permission_mode: PermissionMode,
+    pub manual_override: Option<ModelTarget>,
+    pub forced_effort: Option<EffortLevel>,
+    pub last_routed_label: String,
+    pub last_used_target: Option<String>,
+    pub session_cost_usd: f64,
+    pub quotas: Vec<ProviderQuotaStatus>,
+    pub discovered_models: Vec<ModelTarget>,
+    pub setup_infos: Vec<ProviderSetupInfo>,
+    pub setup_wizard: SetupWizardState,
+    pub mode_picker: ModePickerState,
+    pub git: GitSnapshot,
+    pub entries: Vec<ChatEntry>,
+    pub live_streams: Vec<LiveWorkerStream>,
+    pub live_stream_index: HashMap<String, usize>,
+    pub spinner_frame: usize,
+    pub busy_started_at: Option<Instant>,
+    pub workers: Vec<WorkerUpdate>,
+    pub worker_index: HashMap<String, usize>,
+    pub pending_plan: Option<PendingPlan>,
+    pub queued_prompts: VecDeque<String>,
+    pub active_abort: Option<AbortHandle>,
+    pub busy: bool,
+    pub status_message: String,
+    pub input: String,
+    pub chat_scroll: u16,
+    pub chat_max_scroll: u16,
+    pub diff_scroll: u16,
+    pub auto_scroll_chat: bool,
+    pub mouse_capture: bool,
+    pub left_pct: u16,
+    pub right_pct: u16,
+    pub dragging_divider: Option<DividerDrag>,
+    pub regions: UiRegions,
+    pub should_quit: bool,
+}
+
+impl AppState {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        workspace: PathBuf,
+        config: Config,
+        sessions: Vec<SessionRecord>,
+        active_session: SessionRecord,
+        turns: Vec<TurnRecord>,
+        session_cost_usd: f64,
+        setup_infos: Vec<ProviderSetupInfo>,
+        first_run: bool,
+    ) -> Self {
+        let mut entries = Vec::new();
+        let any_missing = setup_infos.iter().any(|i| !i.installed);
+        let none_installed = setup_infos.iter().all(|i| !i.installed);
+        let setup_wizard = SetupWizardState::from_config(&config, first_run || none_installed);
+
+        if turns.is_empty() {
+            entries.push(ChatEntry {
+                kind: ChatEntryKind::System,
+                text: build_usage_guide(&config, &setup_infos),
+            });
+            if first_run && any_missing {
+                entries.push(ChatEntry {
+                    kind: ChatEntryKind::System,
+                    text: crate::setup::format_setup_guide(&setup_infos),
+                });
+            }
+        } else {
+            for t in turns {
+                let kind = if t.role == "user" {
+                    ChatEntryKind::User
+                } else {
+                    ChatEntryKind::Assistant {
+                        provider: t.provider.unwrap_or_else(|| "kern".to_string()),
+                        model: t.model.unwrap_or_default(),
+                        usage: Some(UsageStats {
+                            input_tokens: t.input_tokens,
+                            output_tokens: t.output_tokens,
+                            thinking_tokens: 0,
+                            cache_read_tokens: t.cache_read_tokens,
+                            cost_usd: t.cost_usd,
+                        }),
+                    }
+                };
+                entries.push(ChatEntry {
+                    kind,
+                    text: t.content,
+                });
+            }
+        }
+
+        let active_session_id = active_session.id.clone();
+        let permission_mode = active_session.permission_mode;
+        let active_session_idx = sessions
+            .iter()
+            .position(|s| s.id == active_session_id)
+            .unwrap_or(0);
+        let mode_picker = ModePickerState::from_config(&config, permission_mode, &[]);
+
+        let last_used_target = entries.iter().rev().find_map(|e| match &e.kind {
+            ChatEntryKind::Assistant {
+                provider, model, ..
+            } if provider != "multi" && !model.is_empty() => Some(format!("{provider}:{model}")),
+            _ => None,
+        });
+
+        Self {
+            workspace,
+            config,
+            focus: FocusPane::Center,
+            sessions,
+            active_session_idx,
+            active_session_id,
+            permission_mode,
+            manual_override: None,
+            forced_effort: None,
+            last_routed_label: last_used_target
+                .clone()
+                .unwrap_or_else(|| "auto".to_string()),
+            last_used_target,
+            session_cost_usd,
+            quotas: Vec::new(),
+            discovered_models: Vec::new(),
+            setup_infos,
+            setup_wizard,
+            mode_picker,
+            git: GitSnapshot::default(),
+            entries,
+            live_streams: Vec::new(),
+            live_stream_index: HashMap::new(),
+            spinner_frame: 0,
+            busy_started_at: None,
+            workers: Vec::new(),
+            worker_index: HashMap::new(),
+            pending_plan: None,
+            queued_prompts: VecDeque::new(),
+            active_abort: None,
+            busy: false,
+            status_message:
+                "F2/Ctrl+O: Mode | F3: Text-Select/Mouse | Shift+Tab: Perms | /copy | /help"
+                    .to_string(),
+            input: String::new(),
+            chat_scroll: 0,
+            chat_max_scroll: 0,
+            diff_scroll: 0,
+            auto_scroll_chat: true,
+            mouse_capture: true,
+            left_pct: 23,
+            right_pct: 30,
+            dragging_divider: None,
+            regions: UiRegions::default(),
+            should_quit: false,
+        }
+    }
+
+    pub fn upsert_worker(&mut self, update: WorkerUpdate) {
+        if let Some(&idx) = self.worker_index.get(&update.worker_id) {
+            self.workers[idx] = update.clone();
+        } else {
+            let idx = self.workers.len();
+            self.worker_index.insert(update.worker_id.clone(), idx);
+            self.workers.push(update.clone());
+        }
+
+        if let Some(&sidx) = self.live_stream_index.get(&update.worker_id) {
+            let s = &mut self.live_streams[sidx];
+            s.state = update.state;
+            s.detail = update.detail;
+        } else {
+            let sidx = self.live_streams.len();
+            self.live_stream_index
+                .insert(update.worker_id.clone(), sidx);
+            self.live_streams.push(LiveWorkerStream {
+                worker_id: update.worker_id,
+                title: update.title,
+                provider: update.provider,
+                model: update.model,
+                text: String::new(),
+                thinking_chars: 0,
+                state: update.state,
+                detail: update.detail,
+            });
+        }
+    }
+
+    pub fn append_stream_delta(&mut self, worker_id: &str, delta: &str) {
+        if let Some(&idx) = self.live_stream_index.get(worker_id) {
+            let s = &mut self.live_streams[idx];
+            s.thinking_chars = 0;
+            s.text.push_str(delta);
+        } else {
+            let idx = self.live_streams.len();
+            self.live_stream_index.insert(worker_id.to_string(), idx);
+            self.live_streams.push(LiveWorkerStream {
+                worker_id: worker_id.to_string(),
+                title: worker_id.to_string(),
+                provider: "worker".to_string(),
+                model: String::new(),
+                text: delta.to_string(),
+                thinking_chars: 0,
+                state: WorkerState::Running,
+                detail: None,
+            });
+        }
+    }
+
+    pub fn append_thinking_delta(&mut self, worker_id: &str, chars: usize) {
+        if let Some(&idx) = self.live_stream_index.get(worker_id) {
+            self.live_streams[idx].thinking_chars += chars;
+        }
+    }
+
+    pub fn clear_workers(&mut self) {
+        self.workers.clear();
+        self.worker_index.clear();
+        self.live_streams.clear();
+        self.live_stream_index.clear();
+    }
+
+    pub fn active_worker_count(&self) -> usize {
+        self.workers
+            .iter()
+            .filter(|w| w.state == WorkerState::Running)
+            .count()
+    }
+
+    pub fn load_session_turns(&mut self, session: SessionRecord, turns: Vec<TurnRecord>, cost: f64) {
+        self.active_session_id = session.id;
+        self.permission_mode = session.permission_mode;
+        self.session_cost_usd = cost;
+        self.entries.clear();
+        for t in turns {
+            let kind = if t.role == "user" {
+                ChatEntryKind::User
+            } else {
+                ChatEntryKind::Assistant {
+                    provider: t.provider.unwrap_or_else(|| "kern".to_string()),
+                    model: t.model.unwrap_or_default(),
+                    usage: Some(UsageStats {
+                        input_tokens: t.input_tokens,
+                        output_tokens: t.output_tokens,
+                        thinking_tokens: 0,
+                        cache_read_tokens: t.cache_read_tokens,
+                        cost_usd: t.cost_usd,
+                    }),
+                }
+            };
+            self.entries.push(ChatEntry {
+                kind,
+                text: t.content,
+            });
+        }
+        self.busy_started_at = None;
+        self.last_used_target = self.entries.iter().rev().find_map(|e| match &e.kind {
+            ChatEntryKind::Assistant {
+                provider, model, ..
+            } if provider != "multi"
+                && provider != "council"
+                && provider != "pipeline"
+                && !model.is_empty() =>
+            {
+                Some(format!("{provider}:{model}"))
+            }
+            _ => None,
+        });
+        self.clear_workers();
+        self.chat_scroll = 0;
+        self.auto_scroll_chat = true;
+    }
+
+    pub fn available_alternatives(&self) -> Vec<ModelTarget> {
+        let mut list = Vec::new();
+        let mut push_unique = |t: ModelTarget| {
+            if !list
+                .iter()
+                .any(|x: &ModelTarget| x.provider == t.provider && x.model == t.model)
+            {
+                list.push(t);
+            }
+        };
+        for level in [
+            EffortLevel::Low,
+            EffortLevel::Medium,
+            EffortLevel::High,
+            EffortLevel::Deep,
+        ] {
+            for t in self.config.tiers.targets_for(level) {
+                let eligible = self.quotas.is_empty()
+                    || self
+                        .quotas
+                        .iter()
+                        .any(|q| q.provider == t.provider && q.eligible);
+                if eligible {
+                    push_unique(t.clone());
+                }
+            }
+        }
+        list
+    }
+}
+
+pub fn is_expensive_model(model: &str, effort: EffortLevel) -> bool {
+    if matches!(effort, EffortLevel::High | EffortLevel::Deep) {
+        return true;
+    }
+    let m = model.to_ascii_lowercase();
+    m.contains("opus")
+        || m.contains("neon")
+        || m.contains("xhigh")
+        || m.contains("gpt-5")
+        || m.contains("gpt-6")
+}
+
+pub fn build_usage_guide(config: &Config, setup_infos: &[ProviderSetupInfo]) -> String {
+    let installed: Vec<&str> = setup_infos
+        .iter()
+        .filter(|i| i.installed)
+        .map(|i| i.name)
+        .collect();
+    let missing: Vec<&str> = setup_infos
+        .iter()
+        .filter(|i| !i.installed)
+        .map(|i| i.name)
+        .collect();
+
+    let status_line = if missing.is_empty() {
+        format!("CLIs ready: {}", installed.join(", "))
+    } else if installed.is_empty() {
+        "No provider CLIs detected — run /setup for install instructions.".to_string()
+    } else {
+        format!(
+            "CLIs ready: {} | Missing: {} (run /setup to install)",
+            installed.join(", "),
+            missing.join(", ")
+        )
+    };
+
+    let fallbacks = config
+        .router
+        .fallbacks
+        .iter()
+        .map(|f| f.display_id())
+        .collect::<Vec<_>>()
+        .join(" -> ");
+
+    let mode_line = match config.routing_mode {
+        RoutingMode::Multi => format!(
+            "Mode: MULTI (Specialist + Quota-Balanced)  |  Router: {}  (fallbacks: {fallbacks})",
+            config.router.primary.display_id()
+        ),
+        RoutingMode::Council => {
+            "Mode: COUNCIL (Parallel Multi-Provider Compare & Synthesize)".to_string()
+        }
+        RoutingMode::Pipeline => {
+            "Mode: PIPELINE (Build with Specialist -> Cross-Provider Review)".to_string()
+        }
+        RoutingMode::Single => format!(
+            "Mode: SINGLE-CLI WRAPPER  |  Target: {}",
+            config.single_target.display_id()
+        ),
+    };
+
+    format!(
+        "Welcome to kern — Multi-Agent CLI Orchestrator\n\
+         {status_line}\n\
+         {mode_line}\n\n\
+         Execution Modes (press F2 / Ctrl+O or click top bar to switch):\n\
+           • /multi                              Specialist + quota-balanced routing (claude=code, agy=explore/plan, opencode=quick/free)\n\
+           • /council                            Run agy + claude + opencode IN PARALLEL & synthesize the best answer\n\
+           • /pipeline                           Build with one provider, then auto-review answer + git diff with another\n\
+           • /single [cli[:model]]               Direct single-CLI wrapper (zero routing overhead)\n\n\
+         Commands & Shortcuts:\n\
+           • F2 / Ctrl+O   Interactive Mode & Model Selector (all discovered models + type-to-filter)\n\
+           • Esc / /stop   Stop active execution immediately (Enter while busy queues a side message)\n\
+           • F3 / /mouse   Toggle Mouse Clicks vs Free Text Selection (or hold Shift+drag)\n\
+           • Shift+Tab     Quick-cycle permissions (ASK -> CODE -> YOLO)\n\
+           • /copy         Copy latest reply to clipboard  |  /setup  CLI install guide\n\
+           • Drag borders  Resize Left/Center/Right panes with the mouse"
+    )
+}
