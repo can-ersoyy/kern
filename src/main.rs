@@ -2,8 +2,6 @@ mod agents;
 mod app;
 mod config;
 mod git;
-#[cfg(feature = "gui")]
-mod gui;
 mod orchestrator;
 mod providers;
 mod quota;
@@ -91,11 +89,6 @@ enum Commands {
         /// Optional session ID prefix or title substring (defaults to latest)
         query: Option<String>,
     },
-    /// Open the desktop window
-    Gui {
-        /// Session ID prefix or title to resume (defaults to this workspace's latest)
-        query: Option<String>,
-    },
     /// Show live provider quotas, today's usage/cost, and active cooldowns
     Limits,
     /// List saved kern sessions
@@ -152,28 +145,6 @@ fn main() -> Result<()> {
                 ui.registry,
                 ui.quota,
             ))
-        }
-        Some(Commands::Gui { query }) => {
-            #[cfg(feature = "gui")]
-            {
-                let ui = Launch::new(&workspace, cli.tier, cli.routing, cli.single)?;
-                // The window owns this thread; background turns still need the runtime.
-                let _runtime = rt.enter();
-                gui::run(
-                    workspace,
-                    ui.config,
-                    ui.first_run,
-                    query,
-                    ui.storage,
-                    ui.registry,
-                    ui.quota,
-                )
-            }
-            #[cfg(not(feature = "gui"))]
-            {
-                let _ = query;
-                anyhow::bail!("This build has no desktop window; rebuild with `--features gui`")
-            }
         }
         None => {
             let ui = Launch::new(&workspace, cli.tier, cli.routing, cli.single)?;

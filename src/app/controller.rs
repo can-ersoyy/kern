@@ -5,7 +5,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command as StdCommand, Stdio};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use tokio::sync::mpsc;
@@ -16,12 +16,14 @@ use crate::app::state::{
     is_expensive_model, AppState, ChatEntry, ChatEntryKind, ConfigEditorState, ConsentKind,
     FocusPane, ModePickerState, PendingPermission, PendingPlan, SetupWizardState,
 };
+use crate::app::steer;
 use crate::config::{Config, EffortLevel, ModelTarget, PermissionMode, RoutingMode};
 use crate::git::{capture_git_snapshot, list_workspace_files, GitSnapshot};
 use crate::orchestrator::executor::{ExecEvent, Executor};
 use crate::orchestrator::router::{RouteDecision, Router};
 use crate::providers::{
     discover_models, PermissionDecision, ProviderRegistry, StreamEvent, ToolPermissionRequest,
+    TurnOutcome,
 };
 use crate::quota::{ProviderQuotaStatus, QuotaManager};
 use crate::setup::inspect_providers;
@@ -57,6 +59,11 @@ pub(crate) enum BgMsg {
         via: String,
     },
     Status(String),
+    /// The answer to `/help <question>`, or why there is none.
+    HelpAnswered {
+        run_id: u64,
+        answer: Result<(ModelTarget, Box<TurnOutcome>), String>,
+    },
 }
 
 /// Picks the session to open and builds the state either interface starts from.
@@ -119,16 +126,64 @@ pub(crate) fn spawn_model_discovery(
     });
 }
 
+fn spawn_quota_snapshot(quota: Arc<QuotaManager>, bg_tx: mpsc::UnboundedSender<BgMsg>) {
+    tokio::spawn(async move {
+        let snap = quota.snapshot().await;
+        let _ = bg_tx.send(BgMsg::Quotas(snap));
+    });
+}
+
+/// How old the limits may get: sooner while work is spending them.
+pub(crate) fn quota_max_age(app: &AppState) -> Duration {
+    if app.busy || app.agents_running() {
+        Duration::from_secs(30)
+    } else {
+        Duration::from_secs(120)
+    }
+}
+
+/// Asks for fresh limits if the last request is older than `max_age`.
+pub(crate) fn refresh_quotas_if_older(
+    app: &mut AppState,
+    quota: &Arc<QuotaManager>,
+    bg_tx: &mpsc::UnboundedSender<BgMsg>,
+    max_age: Duration,
+) {
+    if app
+        .quotas_requested_at
+        .is_some_and(|t| t.elapsed() < max_age)
+    {
+        return;
+    }
+    app.quotas_requested_at = Some(Instant::now());
+    spawn_quota_snapshot(quota.clone(), bg_tx.clone());
+}
+
+/// Limits a CLI reported mid-turn: shown at once, and kept for the next snapshot.
+fn apply_reported_limits(
+    app: &mut AppState,
+    provider: &str,
+    buckets: Vec<crate::providers::QuotaBucket>,
+    quota: &Arc<QuotaManager>,
+    bg_tx: &mpsc::UnboundedSender<BgMsg>,
+) {
+    quota.record_observed(provider, &buckets);
+    if let Some(q) = app.quotas.iter_mut().find(|q| q.provider == provider) {
+        for b in buckets {
+            crate::quota::merge_bucket(&mut q.buckets, b);
+        }
+        q.buckets.sort_by_key(|b| !b.window.starts_with("5h"));
+    }
+    // Routing goes by the combined figure, which the snapshot works out.
+    refresh_quotas_if_older(app, quota, bg_tx, Duration::from_secs(20));
+}
+
 pub(crate) fn spawn_refresh(
     quota: Arc<QuotaManager>,
     workspace: PathBuf,
     bg_tx: mpsc::UnboundedSender<BgMsg>,
 ) {
-    let tx_q = bg_tx.clone();
-    tokio::spawn(async move {
-        let snap = quota.snapshot().await;
-        let _ = tx_q.send(BgMsg::Quotas(snap));
-    });
+    spawn_quota_snapshot(quota, bg_tx.clone());
     let ws_files = workspace.clone();
     let tx_files = bg_tx.clone();
     tokio::spawn(async move {
@@ -187,10 +242,22 @@ pub(crate) fn handle_bg_msg(
     match msg {
         BgMsg::Quotas(q) => {
             app.quotas = q;
+            app.quotas_requested_at = Some(Instant::now());
         }
+        BgMsg::Agent {
+            msg: AgentMsg::Stream(StreamEvent::Limits { provider, buckets }),
+            ..
+        } => apply_reported_limits(app, &provider, buckets, quota, bg_tx),
         BgMsg::Agent { id, msg } => {
-            if agents::handle_msg(app, id, msg) {
+            if agents::handle_msg(app, id.clone(), msg) {
                 spawn_refresh(quota.clone(), app.workspace.clone(), bg_tx.clone());
+                let sv = Services {
+                    storage,
+                    registry,
+                    quota,
+                    bg_tx,
+                };
+                agents::flush_followups(app, &id, &sv);
             }
         }
         BgMsg::Git(g) => {
@@ -223,6 +290,49 @@ pub(crate) fn handle_bg_msg(
                 kind: ChatEntryKind::System,
                 text: format!("[compacted {turn_count} turn(s) via {via}]\n{summary}"),
             });
+            run_next_queued(app, storage, registry, quota, bg_tx);
+        }
+        BgMsg::HelpAnswered { run_id, answer } => {
+            if run_id != app.current_run_id {
+                return;
+            }
+            app.busy = false;
+            app.busy_started_at = None;
+            app.active_abort = None;
+            match answer {
+                Ok((target, out)) => {
+                    // Kept with the session, so a follow-up question has it as context.
+                    let _ = storage.append_turn(
+                        &app.active_session_id,
+                        "assistant",
+                        &out.final_text,
+                        Some(&target.provider),
+                        Some(&target.model),
+                        Some(EffortLevel::Low),
+                        &out.usage,
+                        out.duration_ms,
+                    );
+                    app.session_cost_usd = storage
+                        .session_cost(&app.active_session_id)
+                        .unwrap_or(app.session_cost_usd + out.usage.cost_usd);
+                    app.entries.push(ChatEntry {
+                        kind: ChatEntryKind::Assistant {
+                            provider: target.provider,
+                            model: target.model,
+                            usage: Some(out.usage),
+                        },
+                        text: out.final_text,
+                    });
+                    app.status_message = "Ready".to_string();
+                }
+                Err(why) => {
+                    app.entries.push(ChatEntry {
+                        kind: ChatEntryKind::Error,
+                        text: format!("Could not answer: {why}. /help alone lists the shortcuts."),
+                    });
+                    app.status_message = "Error occurred, see the transcript".to_string();
+                }
+            }
             run_next_queued(app, storage, registry, quota, bg_tx);
         }
         BgMsg::PermissionRequest {
@@ -363,6 +473,11 @@ pub(crate) fn handle_bg_msg(
                             kind: ChatEntryKind::System,
                             text: format!("[rate-limit] {provider}: {message}"),
                         });
+                    }
+                    // The turn ended before it could read the btw; it runs next instead.
+                    StreamEvent::SteerUnsent { text, .. } => queue(app, text),
+                    StreamEvent::Limits { provider, buckets } => {
+                        apply_reported_limits(app, &provider, buckets, quota, bg_tx);
                     }
                     _ => {}
                 },
@@ -596,10 +711,22 @@ pub(crate) fn send_prompt(
         .split_once(char::is_whitespace)
         .unwrap_or((raw.as_str(), ""));
     match command {
+        "/stop" if !args.trim().is_empty() => {
+            let (targets, _) = steer::split_target(app, args);
+            if targets.is_empty() {
+                app.status_message = format!("Nothing running matches {}", args.trim());
+            } else {
+                steer::stop(app, targets, bg_tx);
+            }
+        }
         "/stop" => match app.selected_agent.clone() {
             Some(id) => agents::stop(app, &id, bg_tx),
             None => stop_active_execution(app),
         },
+        "/btw" => {
+            let (targets, text) = steer::split_target(app, args);
+            steer::btw(app, targets, text, storage);
+        }
         "/clear-queue" => {
             app.queued_prompts.clear();
             app.status_message = "Cleared queued messages".to_string();
@@ -618,8 +745,14 @@ pub(crate) fn send_prompt(
         }
         // These start a run of their own, so they wait their turn.
         "/compact" if app.busy => queue(app, raw),
+        "/help" | "/guide" if app.busy && !args.trim().is_empty() => queue(app, raw),
         "/new" | "/resume" | "/delete" if app.busy => {
             app.status_message = format!("Stop the current run (Esc) before {command}");
+        }
+        // With a worker picked (Ctrl+T), the message goes to it as a btw.
+        _ if !raw.starts_with('/') && app.busy && app.target_worker().is_some() => {
+            let targets = steer::default_targets(app);
+            steer::btw(app, targets, raw, storage);
         }
         _ if !raw.starts_with('/') && app.busy => queue(app, raw),
         _ => {
@@ -1016,6 +1149,10 @@ pub(crate) fn handle_slash_command(
                 });
             }
         }
+        "/help" | "/guide" if parts.len() > 1 => {
+            let question = cmd[parts[0].len()..].trim();
+            ask_about_kern(app, question, storage, registry, quota, bg_tx);
+        }
         "/help" | "/guide" => {
             app.entries.push(ChatEntry {
                 kind: ChatEntryKind::System,
@@ -1112,6 +1249,7 @@ pub(crate) fn spawn_compact_session(
                 allowed_tools: Vec::new(),
                 sandbox: false,
                 permission_tx: None,
+                control: None,
             };
             match adapter.run_turn("compact", req, stx).await {
                 Ok(out) if out.error_message.is_none() && !out.final_text.trim().is_empty() => {
@@ -1133,6 +1271,114 @@ pub(crate) fn spawn_compact_session(
             turn_count,
             via,
         });
+    });
+    app.active_abort = Some(handle.abort_handle());
+}
+
+/// The README, built into the binary so questions about kern can be answered anywhere.
+const GUIDE: &str = include_str!("../../README.md");
+
+fn help_prompt(question: &str) -> String {
+    format!(
+        "You are answering a question from someone using kern, the app you are running inside. \
+         Answer only from the guide below, briefly and concretely. If the guide does not cover \
+         it, say so instead of guessing. Do not read files or run tools.\n\n\
+         <guide>\n{GUIDE}\n</guide>\n\nQuestion: {question}"
+    )
+}
+
+/// Answers `/help <question>` with one read-only turn on an inexpensive model, without the
+/// router, since the guide is the only context the answer needs.
+fn ask_about_kern(
+    app: &mut AppState,
+    question: &str,
+    storage: &Storage,
+    registry: &Arc<ProviderRegistry>,
+    quota: &Arc<QuotaManager>,
+    bg_tx: &mpsc::UnboundedSender<BgMsg>,
+) {
+    let asked = format!("/help {question}");
+    let _ = storage.append_turn(
+        &app.active_session_id,
+        "user",
+        &asked,
+        None,
+        None,
+        None,
+        &UsageStats::default(),
+        0,
+    );
+    app.entries.push(ChatEntry {
+        kind: ChatEntryKind::User,
+        text: asked,
+    });
+    app.current_run_id = app.current_run_id.wrapping_add(1);
+    let run_id = app.current_run_id;
+    app.busy = true;
+    app.busy_started_at = Some(Instant::now());
+    app.clear_workers();
+    app.status_message = "Reading the guide...".to_string();
+
+    let prompt = help_prompt(question);
+    let cfg = app.config.clone();
+    let reg = registry.clone();
+    let qm = quota.clone();
+    let st = storage.clone();
+    let sid = app.active_session_id.clone();
+    let workspace = app.workspace.clone();
+    let quotas_cached = app.quotas.clone();
+    let discovered_cached = app.discovered_models.clone();
+    let tx = bg_tx.clone();
+
+    let handle = tokio::spawn(async move {
+        let answer = async {
+            let quotas = if quotas_cached.is_empty() {
+                qm.snapshot().await
+            } else {
+                quotas_cached
+            };
+            // A tier can't be resolved before the CLIs have listed their models.
+            let discovered = if cfg.tier.is_some() && discovered_cached.is_empty() {
+                discover_models(&reg).await
+            } else {
+                discovered_cached
+            };
+            let cfg = cfg.scoped(&discovered).map_err(|e| e.to_string())?;
+            let target = crate::orchestrator::router::select_balanced_target(
+                &cfg,
+                &quotas,
+                EffortLevel::Low,
+            );
+            let adapter = reg
+                .get(&target.provider)
+                .filter(|a| a.is_available())
+                .ok_or_else(|| format!("{} is not installed", target.provider))?;
+            let (stx, _srx) = mpsc::unbounded_channel();
+            let req = crate::providers::ProviderRequest {
+                prompt,
+                model: target.model.clone(),
+                effort: EffortLevel::Low,
+                permission_mode: PermissionMode::Ask,
+                workspace,
+                native_session_id: None,
+                allowed_tools: Vec::new(),
+                sandbox: false,
+                permission_tx: None,
+                control: None,
+            };
+            let out = adapter
+                .run_turn("help", req, stx)
+                .await
+                .map_err(|e| format!("{e:#}"))?;
+            let _ = st.record_usage(&target.provider, &target.model, Some(&sid), &out.usage);
+            match out.error_message {
+                Some(e) => Err(e),
+                None if out.final_text.trim().is_empty() => Err("the reply was empty".to_string()),
+                None => Ok((target, Box::new(out))),
+            }
+        }
+        .await;
+        let _ = tx.send(BgMsg::HelpAnswered { run_id, answer });
     });
     app.active_abort = Some(handle.abort_handle());
 }
@@ -1268,10 +1514,12 @@ pub(crate) fn stop_active_execution(app: &mut AppState) {
         if w.state == crate::orchestrator::executor::WorkerState::Running
             || w.state == crate::orchestrator::executor::WorkerState::Queued
         {
-            w.state = crate::orchestrator::executor::WorkerState::Failed;
+            w.state = crate::orchestrator::executor::WorkerState::Stopped;
             w.detail = Some("stopped".to_string());
         }
+        app.stopping.remove(&w.worker_id);
     }
+    app.stream_target = None;
     app.live_streams.clear();
     app.live_stream_index.clear();
     app.busy = false;
@@ -1342,6 +1590,7 @@ pub(crate) fn dispatch_execution(
     let changed = app.git.changed_files.clone();
     let quotas = app.quotas.clone();
     let tx = bg_tx.clone();
+    let control = app.control.clone();
 
     let handle = tokio::spawn(async move {
         let (etx, mut erx) = mpsc::unbounded_channel();
@@ -1364,7 +1613,9 @@ pub(crate) fn dispatch_execution(
             }
         });
 
-        let exec = Executor::new(cfg, st, reg, qm).with_permission_tx(Some(ptx));
+        let exec = Executor::new(cfg, st, reg, qm)
+            .with_permission_tx(Some(ptx))
+            .with_control(Some(control));
         if let Err(e) = exec
             .execute_decision(
                 decision,
@@ -1757,6 +2008,87 @@ pub(crate) fn save_config_editor(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::providers::{LiveQuotaProbe, ProviderAdapter, ProviderRequest};
+    use std::sync::Mutex;
+
+    #[derive(Default)]
+    struct Recorder(Mutex<Vec<ProviderRequest>>);
+
+    #[async_trait::async_trait]
+    impl ProviderAdapter for Recorder {
+        fn name(&self) -> &'static str {
+            "claude"
+        }
+        fn binary(&self) -> &str {
+            "claude"
+        }
+        fn is_available(&self) -> bool {
+            true
+        }
+        async fn run_turn(
+            &self,
+            _: &str,
+            req: ProviderRequest,
+            _: mpsc::UnboundedSender<StreamEvent>,
+        ) -> Result<TurnOutcome> {
+            self.0.lock().unwrap().push(req);
+            Ok(TurnOutcome {
+                final_text: "Press Ctrl+G.".to_string(),
+                ..Default::default()
+            })
+        }
+        async fn run_router_json(&self, _: &str, _: &str, _: &str) -> Result<String> {
+            anyhow::bail!("help must not be routed")
+        }
+        async fn probe_quota(&self) -> Result<Option<LiveQuotaProbe>> {
+            Ok(None)
+        }
+        async fn list_models(&self) -> Result<Vec<String>> {
+            Ok(Vec::new())
+        }
+    }
+
+    #[tokio::test]
+    async fn help_questions_are_answered_from_the_embedded_guide() {
+        let storage = Storage::open_in_memory().unwrap();
+        let mut config = Config::default();
+        config.tier = None;
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = load_state(dir.path(), &config, false, None, &storage).unwrap();
+        let recorder = Arc::new(Recorder::default());
+        let registry = Arc::new(ProviderRegistry::from_adapters(vec![recorder.clone()]));
+        let quota = Arc::new(QuotaManager::new(config, storage.clone(), registry.clone()));
+        let (tx, mut rx) = mpsc::unbounded_channel();
+
+        app.input.insert("/help how do I merge an agent?");
+        send_prompt(&mut app, &storage, &registry, &quota, &tx);
+        assert!(app.busy);
+        let answer = rx.recv().await.unwrap();
+        handle_bg_msg(&mut app, answer, &storage, &registry, &quota, &tx);
+
+        {
+            let sent = recorder.0.lock().unwrap();
+            assert_eq!(sent.len(), 1);
+            assert_eq!(sent[0].permission_mode, PermissionMode::Ask);
+            assert!(sent[0].prompt.contains("### Parallel Agents"));
+            assert!(sent[0].prompt.ends_with("how do I merge an agent?"));
+        }
+        assert!(!app.busy);
+        assert_eq!(app.entries.last().unwrap().text, "Press Ctrl+G.");
+        let turns = storage.list_turns(&app.active_session_id).unwrap();
+        assert_eq!(turns.len(), 2);
+        assert_eq!(turns[0].content, "/help how do I merge an agent?");
+    }
+
+    #[test]
+    fn the_guide_mentions_every_slash_command() {
+        for (command, _) in crate::app::state::SLASH_COMMANDS {
+            assert!(
+                GUIDE.contains(command),
+                "README.md does not mention {command}"
+            );
+        }
+    }
 
     #[test]
     fn base64_pads_every_tail_length() {

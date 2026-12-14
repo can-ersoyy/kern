@@ -1,6 +1,6 @@
 # kern
 
-**A self-contained multi-agent orchestrator with a terminal UI and a desktop window**
+**A self-contained multi-agent orchestrator for the terminal**
 
 ---
 
@@ -45,11 +45,23 @@ Run several tasks at once, on the same or different CLIs, while the main chat st
 
 1. Type a task and press **`Ctrl+P`** (or `/task claude:sonnet fix the flaky test`). Without a CLI, `kern` picks the provider running the fewest turns.
 2. Each agent works in **its own git worktree**, started from your current files, including uncommitted and untracked ones.
-3. Switch between agents with **`Alt+↑` / `Alt+↓`** or by clicking the sidebar. Typing into an agent's view sends a follow-up to the same CLI session.
+3. Switch between agents with **`Alt+↑` / `Alt+↓`** or by clicking the sidebar. Typing into an agent's view sends a follow-up to the same CLI session. While the agent works, what you type reaches it as a btw message (see below).
 4. **`Ctrl+G`** (`/merge`) applies the agent's changes to your files, unstaged. If they conflict with yours, nothing is touched.
 5. **`/discard`** deletes the agent and its worktree. Unmerged work needs a second `/discard`.
 
 Agents are saved across restarts. Quitting stops running agents but keeps their changes. Ignored files (such as `target/` or `node_modules/`) are not copied into worktrees, so an agent's first build there starts from scratch. Worktrees need git 2.40 or newer.
+
+### Talking to Work in Progress
+
+You don't have to wait for a turn to finish, or stop everything, to change course.
+
+- **btw messages**: `/btw [agent|cli|all] <message>` sends a message to a running agent or worker. With no target, it goes to the agent on screen, to the worker picked with `Ctrl+T`, or to every worker of the current run.
+  - **Claude** reads the message during its turn.
+  - **agy** and **OpenCode** can't read messages mid-turn, so kern runs the message as a follow-up as soon as the turn ends. The transcript says which happened.
+- **Pick a worker while a run streams**: `Ctrl+T` steps through the running workers of a council, pipeline or split task. Enter then sends a btw to the picked worker, and `Ctrl+X` stops only that worker. With no worker picked, Enter queues the message for after the run.
+- **Stop one thing**: `Ctrl+X` or `/stop <agent|cli>` stops one worker or agent and lets the rest continue. A stopped council member is left out of the synthesis. A stopped build skips its review.
+- **Clean stops**: kern asks the CLI to end the turn the way Ctrl+C would, so its session can be resumed and what it wrote so far is kept. A CLI that hasn't exited after a few seconds is ended. Stopping an agent a second time ends it at once.
+- `Esc` still stops the whole main-chat run immediately.
 
 ### Permissions & Safety
 
@@ -61,35 +73,16 @@ Agents are saved across restarts. Quitting stops running agents but keeps their 
 
 ### Terminal UI
 
-- **Left**: agents with their status, sessions, and live limits per CLI.
+- **Left**: agents with their status, sessions, and usage per CLI. Each limit has its own line, with its percentage left and the time until it resets, so a 5-hour window and a weekly limit don't hide each other. Claude's limits are read from what it reports during turns. The limits refresh every 30 seconds while something runs, every 2 minutes otherwise, and after each turn.
 - **Center**: the transcript with Markdown rendering, and the prompt box with history, `@file` and `/` completion, and queueing while busy.
 - **Right**: subtask workers and the changed files of your workspace, or of the agent you are viewing. Open a file to see its diff.
 - Mouse clicks work on the mode, tier and permission labels, sidebar rows, diffs, and Merge / Discard. `F3` hands the mouse back to the terminal for selecting text.
 
+### Asking How to Use kern
+
+Type **`/help <question>`**, for example `/help how do I merge an agent?`. This guide is built into the app, and an inexpensive model answers from it, read-only. `/help` on its own lists the shortcuts without calling a model.
+
 ---
-
-### Desktop Window
-
-`kern gui` opens a native window drawn with GPUI. It shares sessions, agents, settings and commands with the terminal UI.
-
-- Sidebar with parallel agents, saved sessions and provider limits
-- Transcript blocks with Markdown and copy buttons, and a composer with `@file` and `/command` completion
-- Changes panel with per-file diffs, and Merge / Discard for agents
-- Command palette with `Ctrl+K`, model search with `Ctrl+O`
-
-| Key | Action |
-| --- | --- |
-| `Enter` / `Shift+Enter` | Send / new line |
-| `Ctrl+Enter` | Run the message on a parallel agent |
-| `Alt+↑` `Alt+↓` | Switch between main chat and agents |
-| `Ctrl+G` | Merge the viewed agent |
-| `Shift+Tab` | Cycle permission mode |
-| `Ctrl+N` / `Ctrl+,` | New session / settings |
-| `Ctrl+B` / `Ctrl+J` | Toggle sidebar / changes panel |
-| `Ctrl+Shift+C` | Copy the latest reply |
-| `Esc` / `Ctrl+Q` | Close or stop / quit |
-
-It needs Linux with Wayland and a Vulkan driver.
 
 ## Installation & Setup
 
@@ -107,9 +100,6 @@ It needs Linux with Wayland and a Vulkan driver.
 git clone <repo-url> kern
 cd kern
 cargo build --release
-
-# Terminal UI only (much faster to build)
-cargo build --release --no-default-features
 
 # Optional: install to PATH
 cp target/release/kern ~/.local/bin/kern
@@ -161,6 +151,8 @@ kern setup
 | `Ctrl+P` / `Ctrl+Enter`                  | Run the typed task on a new parallel agent                                          |
 | `Alt+↑` / `Alt+↓`                      | Switch between the main chat and agents                                             |
 | `Ctrl+G`                                   | Merge the viewed agent into your files                                              |
+| `Ctrl+T`                                   | Pick the running worker that Enter (btw) and `Ctrl+X` aim at                        |
+| `Ctrl+X`                                   | Stop only the picked worker, or the agent on screen                                 |
 | `Ctrl+Y`                                   | Copy the last reply or the open diff                                                |
 | `F2` / `Ctrl+O`                          | Open Mode, Tier & Model Selector                                                    |
 | `F3`                                       | Toggle mouse capture vs. free terminal text selection                               |
@@ -170,7 +162,7 @@ kern setup
 | `F8`                                       | Open live `config.toml` editor (`Ctrl+S` save & reload, `Ctrl+E` `$EDITOR`) |
 | `Shift+Tab`                                | Cycle permission mode (`PLAN` -> `CODE` -> `YOLO`)                            |
 | `Tab`                                      | Cycle focus between panes (or accept `@file` / `/cmd` autocomplete)             |
-| `Esc`                                      | Close popup or dialog / leave agent view / stop the run                             |
+| `Esc`                                      | Close popup or dialog / stop or leave the agent on screen / stop the whole run      |
 | `Shift+Enter` / `Alt+Enter` / `Ctrl+J` | Insert newline in prompt                                                            |
 
 ### Slash Commands
@@ -178,6 +170,8 @@ kern setup
 | Command                                                                                      | Description                                                    |
 | -------------------------------------------------------------------------------------------- | -------------------------------------------------------------- |
 | `/task [cli[:model]] <task>`, `/merge`, `/discard`, `/main`                          | Start, merge, delete, or leave a parallel agent                |
+| `/btw [agent\|cli\|all] <message>`                                                          | Send a message to running work without stopping it             |
+| `/stop [agent\|cli]`                                                                        | Stop the whole run, or only the named worker or agent          |
 | `/clear-queue`                                                                             | Drop messages queued while busy                                |
 | `/multi`, `/council`, `/pipeline`, `/single [cli[:model]]`                           | Switch execution mode                                          |
 | `/tier <cheap\|mid\|expensive\|off>`, `/cheap`, `/mid`, `/expensive`                    | Restrict automatic model selection to a tier                   |
@@ -188,7 +182,7 @@ kern setup
 | `/config` (`/options`, `/settings`)                                                    | Open live `config.toml` editor                               |
 | `/diff`                                                                                    | Open zoomed Git Diff viewer                                    |
 | `/new [title]`, `/resume <query>`, `/delete`                                           | Create, resume, or delete sessions                             |
-| `/copy`, `/refresh`, `/mouse`, `/setup`, `/clear`, `/stop`, `/help`, `/quit` | Utilities                                                      |
+| `/copy`, `/refresh`, `/mouse`, `/setup`, `/clear`, `/help`, `/quit`          | Utilities                                                      |
 
 ---
 

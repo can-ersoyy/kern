@@ -9,9 +9,10 @@ use tokio::process::Command;
 use tokio::sync::{mpsc, oneshot};
 
 use crate::config::PermissionMode;
+use crate::providers::control::{next_command, sleep_until, TurnCommand, TurnControl, STOP_GRACE};
 use crate::providers::{
     extract_json_object, looks_like_rate_limit, LiveQuotaProbe, PermissionDecision,
-    ProviderAdapter, ProviderRequest, StreamEvent, ToolPermissionRequest, TurnOutcome,
+    ProviderAdapter, ProviderRequest, QuotaBucket, StreamEvent, ToolPermissionRequest, TurnOutcome,
 };
 use crate::setup::find_in_path;
 use crate::storage::UsageStats;
@@ -23,6 +24,63 @@ pub struct ClaudeAdapter {
 impl ClaudeAdapter {
     pub fn new(binary: String) -> Self {
         Self { binary }
+    }
+}
+
+/// How long a finished turn waits for a btw message that may start a turn of its own.
+const FOLLOW_UP_WAIT: std::time::Duration = std::time::Duration::from_secs(4);
+
+#[derive(Debug, Clone, Copy)]
+enum Deadline {
+    CloseInput,
+    Kill,
+}
+
+fn user_message(text: &str) -> String {
+    let mut line = json!({
+        "type": "user",
+        "message": { "role": "user", "content": text }
+    })
+    .to_string();
+    line.push('\n');
+    line
+}
+
+fn interrupt_request() -> String {
+    let mut line = json!({
+        "type": "control_request",
+        "request_id": format!("kern-stop-{}", uuid::Uuid::new_v4()),
+        "request": { "subtype": "interrupt" }
+    })
+    .to_string();
+    line.push('\n');
+    line
+}
+
+async fn write_stdin(stdin: &mut Option<tokio::process::ChildStdin>, line: &str) {
+    if let Some(pipe) = stdin.as_mut() {
+        if pipe.write_all(line.as_bytes()).await.is_err() || pipe.flush().await.is_err() {
+            *stdin = None;
+        }
+    }
+}
+
+/// Ends the input, so the CLI exits after its turn. btw messages that came in too late to be
+/// read are handed back to run as a follow-up.
+fn close_input(
+    stdin: &mut Option<tokio::process::ChildStdin>,
+    control: &mut Option<TurnControl>,
+    worker_id: &str,
+    tx: &mpsc::UnboundedSender<StreamEvent>,
+) {
+    stdin.take();
+    if let Some(c) = control.take() {
+        for text in c.detach() {
+            let _ = tx.send(StreamEvent::SteerUnsent {
+                worker_id: worker_id.to_string(),
+                text,
+            });
+        }
     }
 }
 
@@ -126,6 +184,14 @@ pub fn parse_claude_stream_line(
                 }
             }
         }
+        "rate_limit_event" => {
+            if let Some(bucket) = v.get("rate_limit_info").and_then(parse_claude_rate_limit) {
+                events.push(StreamEvent::Limits {
+                    provider: "claude".to_string(),
+                    buckets: vec![bucket],
+                });
+            }
+        }
         "result" => {
             if let Some(is_err) = v.get("is_error").and_then(|b| b.as_bool()) {
                 if is_err {
@@ -215,6 +281,8 @@ impl ProviderAdapter for ClaudeAdapter {
     ) -> Result<TurnOutcome> {
         let interactive_perms =
             req.permission_mode == PermissionMode::Code && req.permission_tx.is_some();
+        // With stdin open, the turn takes btw messages and stops cleanly.
+        let live_input = interactive_perms || req.control.is_some();
 
         let start = Instant::now();
         let mut cmd = Command::new(&self.binary);
@@ -229,10 +297,11 @@ impl ProviderAdapter for ClaudeAdapter {
             .arg("--effort")
             .arg(req.effort.cli_effort_arg());
 
+        if live_input {
+            cmd.arg("--input-format").arg("stream-json");
+        }
         if interactive_perms {
-            cmd.arg("--input-format")
-                .arg("stream-json")
-                .arg("--permission-mode")
+            cmd.arg("--permission-mode")
                 .arg("acceptEdits")
                 .arg("--permission-prompt-tool")
                 .arg("stdio");
@@ -260,7 +329,7 @@ impl ProviderAdapter for ClaudeAdapter {
             cmd.arg("--resume").arg(sid);
         }
 
-        if interactive_perms {
+        if live_input {
             cmd.kill_on_drop(true)
                 .stdin(Stdio::piped())
                 .stdout(Stdio::piped())
@@ -279,27 +348,18 @@ impl ProviderAdapter for ClaudeAdapter {
         let mut child = cmd
             .spawn()
             .with_context(|| format!("Failed to spawn {}", self.binary))?;
-        let mut child_stdin = if interactive_perms {
-            child.stdin.take()
-        } else {
-            None
-        };
+        let mut child_stdin = if live_input { child.stdin.take() } else { None };
         let stdout = child.stdout.take().context("Missing claude stdout")?;
         let stderr = child.stderr.take().context("Missing claude stderr")?;
 
-        if let Some(ref mut stdin) = child_stdin {
-            let user_msg = json!({
-                "type": "user",
-                "message": {
-                    "role": "user",
-                    "content": req.prompt,
-                }
-            });
-            let mut line = user_msg.to_string();
-            line.push('\n');
-            stdin.write_all(line.as_bytes()).await?;
-            stdin.flush().await?;
+        if child_stdin.is_some() {
+            write_stdin(&mut child_stdin, &user_message(&req.prompt)).await;
         }
+        let mut control = req
+            .control
+            .as_ref()
+            .filter(|_| child_stdin.is_some())
+            .map(|hub| hub.attach(worker_id, true));
 
         let stderr_handle = tokio::spawn(async move {
             let mut reader = BufReader::new(stderr).lines();
@@ -313,7 +373,57 @@ impl ProviderAdapter for ClaudeAdapter {
 
         let mut outcome = TurnOutcome::default();
         let mut reader = BufReader::new(stdout).lines();
-        while let Ok(Some(line)) = reader.next_line().await {
+        // btw messages sent during the current turn. Claude either folds them into that turn
+        // or answers them in a turn of their own right after it, so a turn that got one waits
+        // briefly for more output before the input is closed.
+        let mut steers_in_turn = 0usize;
+        // While set: (when, what) – close stdin once a turn has really ended, or kill a
+        // process that ignores a stop.
+        let mut deadline: Option<(tokio::time::Instant, Deadline)> = None;
+        let mut usage_so_far = UsageStats::default();
+
+        loop {
+            let line = tokio::select! {
+                line = reader.next_line() => match line {
+                    Ok(Some(line)) => line,
+                    _ => break,
+                },
+                cmd = next_command(&mut control) => {
+                    match cmd {
+                        TurnCommand::Steer(text) => {
+                            write_stdin(&mut child_stdin, &user_message(&text)).await;
+                            steers_in_turn += 1;
+                            // A turn that already ended keeps the process open for this one.
+                            if matches!(deadline, Some((_, Deadline::CloseInput))) {
+                                deadline = Some((
+                                    tokio::time::Instant::now() + FOLLOW_UP_WAIT,
+                                    Deadline::CloseInput,
+                                ));
+                            }
+                        }
+                        TurnCommand::Interrupt if !outcome.interrupted => {
+                            outcome.interrupted = true;
+                            write_stdin(&mut child_stdin, &interrupt_request()).await;
+                            deadline = Some((tokio::time::Instant::now() + STOP_GRACE, Deadline::Kill));
+                        }
+                        TurnCommand::Interrupt => {}
+                    }
+                    continue;
+                }
+                _ = sleep_until(deadline.map(|(d, _)| d)) => {
+                    match deadline.take().map(|(_, what)| what) {
+                        Some(Deadline::CloseInput) => {
+                            close_input(&mut child_stdin, &mut control, worker_id, &tx);
+                        }
+                        Some(Deadline::Kill) => {
+                            let _ = child.start_kill();
+                        }
+                        None => {}
+                    }
+                    continue;
+                }
+            };
+
             if interactive_perms {
                 if let Some((request_id, tool_name, raw_input, summary)) =
                     parse_claude_control_request(&line)
@@ -330,40 +440,60 @@ impl ProviderAdapter for ClaudeAdapter {
                     } else {
                         PermissionDecision::Deny
                     };
-                    if let Some(ref mut stdin) = child_stdin {
-                        let resp_line =
-                            format_claude_control_response(&request_id, decision, &raw_input);
-                        let _ = stdin.write_all(resp_line.as_bytes()).await;
-                        let _ = stdin.flush().await;
-                    }
+                    let resp_line =
+                        format_claude_control_response(&request_id, decision, &raw_input);
+                    write_stdin(&mut child_stdin, &resp_line).await;
                     continue;
                 }
             }
 
-            let is_result = serde_json::from_str::<Value>(&line)
+            let kind = serde_json::from_str::<Value>(&line)
                 .ok()
-                .and_then(|v| {
-                    v.get("type")
-                        .and_then(|t| t.as_str())
-                        .map(|s| s == "result")
-                })
-                .unwrap_or(false);
+                .and_then(|v| v.get("type").and_then(|t| t.as_str()).map(str::to_string));
+            let is_result = kind.as_deref() == Some("result");
+            let produces_output = matches!(kind.as_deref(), Some("stream_event" | "assistant"));
+            if produces_output {
+                if matches!(deadline, Some((_, Deadline::CloseInput))) {
+                    // A btw message started a turn of its own after the last one.
+                    deadline = None;
+                }
+            }
 
+            if is_result {
+                outcome.usage = UsageStats::default();
+            }
             for ev in parse_claude_stream_line(&line, worker_id, &mut outcome) {
                 let _ = tx.send(ev);
             }
 
             if is_result {
-                // Close stdin so bidirectional stream-json exits cleanly after the turn completes.
-                child_stdin.take();
+                // Each turn reports its own usage; add them up across a btw follow-up turn.
+                usage_so_far.add_assign(&outcome.usage);
+                outcome.usage = usage_so_far.clone();
+                if outcome.interrupted {
+                    close_input(&mut child_stdin, &mut control, worker_id, &tx);
+                } else if std::mem::take(&mut steers_in_turn) > 0 && child_stdin.is_some() {
+                    deadline = Some((
+                        tokio::time::Instant::now() + FOLLOW_UP_WAIT,
+                        Deadline::CloseInput,
+                    ));
+                } else {
+                    // Close stdin so bidirectional stream-json exits cleanly after the turn.
+                    close_input(&mut child_stdin, &mut control, worker_id, &tx);
+                }
             }
         }
+        close_input(&mut child_stdin, &mut control, worker_id, &tx);
 
         let status = child.wait().await?;
         let stderr_text = stderr_handle.await.unwrap_or_default();
         outcome.duration_ms = start.elapsed().as_millis() as u64;
 
-        if !status.success() {
+        if outcome.interrupted {
+            // Claude reports a stopped turn as an error; it is what the user asked for.
+            outcome.error_message = None;
+            outcome.rate_limited = false;
+        } else if !status.success() {
             let msg = if !stderr_text.trim().is_empty() {
                 stderr_text.trim().to_string()
             } else {
@@ -448,6 +578,44 @@ impl ProviderAdapter for ClaudeAdapter {
     }
 }
 
+/// One of Claude's subscription limits, from a `rate_limit_event`. Its `utilization` may be a
+/// fraction or a percentage, and `resetsAt` seconds or milliseconds since the epoch.
+fn parse_claude_rate_limit(info: &Value) -> Option<QuotaBucket> {
+    let kind = info.get("rateLimitType").and_then(Value::as_str)?;
+    let window = match kind {
+        "five_hour" => "5h".to_string(),
+        "seven_day" => "weekly".to_string(),
+        other => other.replace("seven_day_", "weekly ").replace('_', " "),
+    };
+    let used =
+        info.get("utilization").and_then(Value::as_f64).map(
+            |u| {
+                if u > 1.0 {
+                    u / 100.0
+                } else {
+                    u
+                }
+            },
+        );
+    let rejected = info.get("status").and_then(Value::as_str) == Some("rejected");
+    let remaining_fraction = match (rejected, used) {
+        (true, _) => 0.0,
+        (false, Some(used)) => (1.0 - used).clamp(0.0, 1.0),
+        // "allowed" without a figure: plenty left, which is all the CLI tells us.
+        (false, None) => return None,
+    };
+    let reset_time = info.get("resetsAt").and_then(Value::as_i64).and_then(|t| {
+        let secs = if t > 100_000_000_000 { t / 1000 } else { t };
+        chrono::DateTime::from_timestamp(secs, 0)
+    });
+    Some(QuotaBucket {
+        label: window.clone(),
+        window,
+        remaining_fraction,
+        reset_time,
+    })
+}
+
 pub fn parse_claude_control_request(line: &str) -> Option<(String, String, Value, String)> {
     let v: Value = serde_json::from_str(line).ok()?;
     if v.get("type").and_then(|t| t.as_str()) != Some("control_request") {
@@ -528,6 +696,120 @@ mod tests {
         assert!((outcome.usage.cost_usd - 0.0042).abs() < 1e-6);
         assert_eq!(outcome.usage.input_tokens, 300);
         assert_eq!(outcome.usage.cache_read_tokens, 100);
+    }
+
+    /// A stand-in for `claude` that works on its first message until a btw or a stop comes.
+    fn fake_claude(dir: &std::path::Path) -> String {
+        use std::os::unix::fs::PermissionsExt;
+        let path = dir.join("claude");
+        std::fs::write(
+            &path,
+            r#"#!/bin/sh
+delta() { printf '{"type":"stream_event","session_id":"s1","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"%s"}}}\n' "$1"; }
+while IFS= read -r line; do
+  case "$line" in
+    *interrupt*) echo '{"type":"result","is_error":true,"result":"Request interrupted by user","session_id":"s1"}' ;;
+    *btw*) delta "and the btw. "; echo '{"type":"result","is_error":false,"result":"","session_id":"s1","usage":{"input_tokens":5,"output_tokens":2}}' ;;
+    *) delta "working on it. " ;;
+  esac
+done
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        path.to_string_lossy().to_string()
+    }
+
+    fn request(
+        dir: &std::path::Path,
+        hub: &crate::providers::control::ControlHub,
+    ) -> ProviderRequest {
+        ProviderRequest {
+            prompt: "do the thing".to_string(),
+            model: "haiku".to_string(),
+            effort: crate::config::EffortLevel::Low,
+            permission_mode: PermissionMode::Yolo,
+            workspace: dir.to_path_buf(),
+            native_session_id: None,
+            allowed_tools: Vec::new(),
+            sandbox: false,
+            permission_tx: None,
+            control: Some(hub.clone()),
+        }
+    }
+
+    async fn wait_live(hub: &crate::providers::control::ControlHub) {
+        for _ in 0..200 {
+            if hub.is_live("w") {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        panic!("the turn never became controllable");
+    }
+
+    #[tokio::test]
+    async fn a_btw_reaches_claude_mid_turn() {
+        let dir = tempfile::tempdir().unwrap();
+        let adapter = ClaudeAdapter::new(fake_claude(dir.path()));
+        let hub = crate::providers::control::ControlHub::default();
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let req = request(dir.path(), &hub);
+        let turn = tokio::spawn(async move { adapter.run_turn("w", req, tx).await });
+        wait_live(&hub).await;
+        assert_eq!(
+            hub.steer("w", "btw also this"),
+            crate::providers::control::Delivery::Live
+        );
+        let out = turn.await.unwrap().unwrap();
+        assert_eq!(out.final_text, "working on it. and the btw. ");
+        assert!(out.error_message.is_none());
+        assert!(!out.interrupted);
+        assert_eq!(out.usage.input_tokens, 5);
+        assert!(!hub.is_live("w"));
+    }
+
+    #[tokio::test]
+    async fn a_stopped_claude_turn_keeps_its_text_and_is_no_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let adapter = ClaudeAdapter::new(fake_claude(dir.path()));
+        let hub = crate::providers::control::ControlHub::default();
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let req = request(dir.path(), &hub);
+        let turn = tokio::spawn(async move { adapter.run_turn("w", req, tx).await });
+        wait_live(&hub).await;
+        assert!(hub.interrupt("w"));
+        let out = tokio::time::timeout(std::time::Duration::from_secs(5), turn)
+            .await
+            .expect("a stop ends the turn without waiting for the kill")
+            .unwrap()
+            .unwrap();
+        assert!(out.interrupted);
+        assert!(out.error_message.is_none());
+        assert_eq!(out.final_text, "working on it. ");
+        assert_eq!(out.native_session_id.as_deref(), Some("s1"));
+    }
+
+    #[test]
+    fn reads_five_hour_and_weekly_limits_separately() {
+        let mut outcome = TurnOutcome::default();
+        let five = r#"{"type":"rate_limit_event","rate_limit_info":{"status":"allowed_warning","rateLimitType":"five_hour","utilization":0.8,"resetsAt":1765735200}}"#;
+        let week = r#"{"type":"rate_limit_event","rate_limit_info":{"status":"allowed","rateLimitType":"seven_day_opus","utilization":35,"resetsAt":1766246400000}}"#;
+        let quiet = r#"{"type":"rate_limit_event","rate_limit_info":{"status":"allowed","rateLimitType":"five_hour"}}"#;
+        let buckets: Vec<QuotaBucket> = [five, week, quiet]
+            .iter()
+            .flat_map(|l| parse_claude_stream_line(l, "w", &mut outcome))
+            .flat_map(|ev| match ev {
+                StreamEvent::Limits { buckets, .. } => buckets,
+                _ => Vec::new(),
+            })
+            .collect();
+        assert_eq!(buckets.len(), 2);
+        assert_eq!(buckets[0].window, "5h");
+        assert!((buckets[0].remaining_fraction - 0.2).abs() < 1e-9);
+        assert_eq!(buckets[1].window, "weekly opus");
+        assert!((buckets[1].remaining_fraction - 0.65).abs() < 1e-9);
+        assert_eq!(buckets[1].reset_time.unwrap().timestamp(), 1766246400);
     }
 
     #[test]

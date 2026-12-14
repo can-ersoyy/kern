@@ -11,6 +11,7 @@ use crate::config::{EffortLevel, ModelTarget, PermissionMode};
 use crate::git::{
     merge_worktree, remove_worktree, worktree_cwd, worktree_diff, DiffFile, MergeOutcome,
 };
+use crate::providers::control::Delivery;
 use crate::providers::{ProviderRegistry, ProviderRequest, StreamEvent, TurnOutcome};
 use crate::quota::QuotaManager;
 use crate::storage::Storage;
@@ -172,11 +173,12 @@ pub fn start(app: &mut AppState, args: &str, sv: &Services) {
     run_turn(app, &id, prompt, sv);
 }
 
-/// Sends `prompt` to an existing agent, resuming its session in the same worktree.
+/// Sends `prompt` to an existing agent, resuming its session in the same worktree. While the
+/// agent works, the prompt goes to it as a btw message instead.
 pub fn follow_up(app: &mut AppState, id: &str, prompt: String, sv: &Services) {
     let why = match app.agent(id).map(|a| a.state) {
         None => return,
-        Some(AgentState::Running) => "This agent is still working (Esc stops it)",
+        Some(AgentState::Running) => return btw(app, id, prompt),
         Some(AgentState::Merged) => "This agent was merged. Ctrl+P starts a new one",
         Some(_) if app.merging.as_deref() == Some(id) => "Wait for the merge to finish",
         Some(_) => return run_turn(app, id, prompt, sv),
@@ -215,6 +217,7 @@ fn run_turn(app: &mut AppState, id: &str, prompt: String, sv: &Services) {
     let sandbox = app.config.sandbox;
     let session = app.active_session_id.clone();
     let send_id = id.to_string();
+    let control = app.control.clone();
 
     let handle = tokio::spawn(async move {
         let send = |msg: AgentMsg| {
@@ -271,6 +274,7 @@ fn run_turn(app: &mut AppState, id: &str, prompt: String, sv: &Services) {
             allowed_tools,
             sandbox,
             permission_tx: Some(ptx),
+            control: Some(control),
         };
         let result = adapter.run_turn(&job.id, req, stx).await;
         let _ = streams.await;
@@ -298,7 +302,69 @@ fn run_turn(app: &mut AppState, id: &str, prompt: String, sv: &Services) {
     save(app, id);
 }
 
+/// Hands a btw message to a running agent: straight into its turn when its CLI can read one,
+/// otherwise as a follow-up that starts as soon as the turn ends.
+pub fn btw(app: &mut AppState, id: &str, text: String) {
+    let text = text.trim().to_string();
+    if text.is_empty() {
+        return;
+    }
+    let delivery = app.control.steer(id, &text);
+    let Some(task) = app.agents.iter_mut().find(|a| a.id == id) else {
+        return;
+    };
+    if task.state != AgentState::Running {
+        app.status_message = "This agent is not working; type to send a follow-up".to_string();
+        return;
+    }
+    match delivery {
+        Delivery::Live => {
+            task.entries.push(AgentEntry::User(format!("btw: {text}")));
+            app.status_message = format!("Sent to {} while it works", task.provider);
+        }
+        Delivery::NotSteerable | Delivery::NotRunning => {
+            task.entries.push(AgentEntry::Note(format!(
+                "Queued for when this turn ends ({} cannot read messages mid-turn): {text}",
+                task.provider
+            )));
+            app.status_message = "Queued; it runs as soon as this turn ends".to_string();
+            app.agent_followups
+                .entry(id.to_string())
+                .or_default()
+                .push(text);
+        }
+    }
+    save(app, id);
+}
+
+/// Runs the btw messages an agent could not read mid-turn, now that its turn is over.
+pub fn flush_followups(app: &mut AppState, id: &str, sv: &Services) {
+    if app.agent(id).map(|a| a.state) != Some(AgentState::Ready) {
+        return;
+    }
+    let Some(pending) = app.agent_followups.remove(id).filter(|p| !p.is_empty()) else {
+        return;
+    };
+    run_turn(app, id, pending.join("\n\n"), sv);
+}
+
+/// Stops an agent. The first request lets its CLI end the turn cleanly, keeping its session;
+/// a second one, or a turn that cannot be stopped that way, ends it at once.
 pub fn stop(app: &mut AppState, id: &str, bg_tx: &mpsc::UnboundedSender<BgMsg>) {
+    let running = app
+        .agent(id)
+        .is_some_and(|a| a.state == AgentState::Running);
+    if running && !app.stopping.contains(id) && app.control.interrupt(id) {
+        app.stopping.insert(id.to_string());
+        app.status_message = "Stopping the agent... (stop again to end it at once)".to_string();
+        return;
+    }
+    force_stop(app, id, bg_tx);
+}
+
+fn force_stop(app: &mut AppState, id: &str, bg_tx: &mpsc::UnboundedSender<BgMsg>) {
+    app.stopping.remove(id);
+    drop_followups(app, id);
     if let Some(abort) = app.agent_aborts.remove(id) {
         abort.abort();
     }
@@ -380,7 +446,8 @@ pub fn discard(app: &mut AppState, id: &str, bg_tx: &mpsc::UnboundedSender<BgMsg
             "This deletes the agent's unmerged work. Discard again to confirm".to_string();
         return;
     }
-    stop(app, id, bg_tx);
+    force_stop(app, id, bg_tx);
+    app.agent_followups.remove(id);
     let Some(index) = app.agents.iter().position(|a| a.id == id) else {
         return;
     };
@@ -429,6 +496,12 @@ pub fn handle_msg(app: &mut AppState, id: String, msg: AgentMsg) -> bool {
                 task.entries
                     .push(AgentEntry::Note(format!("Rate limit: {message}")));
             }
+            StreamEvent::SteerUnsent { text, .. } => {
+                task.entries.push(AgentEntry::Note(format!(
+                    "Arrived as the turn ended; it runs next: {text}"
+                )));
+                app.agent_followups.entry(id).or_default().push(text);
+            }
             _ => {}
         },
         AgentMsg::Stream(_) => {}
@@ -437,8 +510,27 @@ pub fn handle_msg(app: &mut AppState, id: String, msg: AgentMsg) -> bool {
                 return false;
             }
             app.agent_aborts.remove(&id);
+            app.stopping.remove(&id);
             let streamed = app.agent_live.remove(&id).unwrap_or_default();
             match result {
+                Ok(out) if out.interrupted => {
+                    task.tokens += out.usage.total_tokens();
+                    task.cost_usd += out.usage.cost_usd;
+                    if out.native_session_id.is_some() {
+                        task.native_session_id = out.native_session_id.clone();
+                    }
+                    let text = if out.final_text.trim().is_empty() {
+                        streamed
+                    } else {
+                        out.final_text.clone()
+                    };
+                    if !text.trim().is_empty() {
+                        task.entries.push(AgentEntry::Reply(text));
+                    }
+                    task.entries
+                        .push(AgentEntry::Note("Stopped; its session is kept".to_string()));
+                    task.state = AgentState::Stopped;
+                }
                 Ok(out) => {
                     task.tokens += out.usage.total_tokens();
                     task.cost_usd += out.usage.cost_usd;
@@ -474,6 +566,9 @@ pub fn handle_msg(app: &mut AppState, id: String, msg: AgentMsg) -> bool {
                 if diff.len() == 1 { "" } else { "s" }
             );
             app.agent_diffs.insert(id.clone(), diff);
+            if task.state != AgentState::Ready {
+                drop_followups(app, &id);
+            }
             save(app, &id);
             return true;
         }
@@ -513,4 +608,18 @@ pub fn handle_msg(app: &mut AppState, id: String, msg: AgentMsg) -> bool {
         }
     }
     false
+}
+
+/// Notes the btw messages that will not run because the agent's turn did not finish.
+fn drop_followups(app: &mut AppState, id: &str) {
+    let Some(pending) = app.agent_followups.remove(id).filter(|p| !p.is_empty()) else {
+        return;
+    };
+    if let Some(task) = app.agents.iter_mut().find(|a| a.id == id) {
+        for text in pending {
+            task.entries.push(AgentEntry::Note(format!(
+                "Not sent, the turn did not finish: {text}"
+            )));
+        }
+    }
 }

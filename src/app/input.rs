@@ -56,7 +56,7 @@ impl InputBuffer {
     }
 
     /// Moves the cursor, growing the selection when `extend` is set.
-    #[cfg_attr(not(feature = "gui"), allow(dead_code))]
+    #[cfg(test)]
     pub fn set_cursor(&mut self, pos: usize, extend: bool) {
         let mut pos = pos.min(self.text.len());
         while !self.text.is_char_boundary(pos) {
@@ -67,7 +67,7 @@ impl InputBuffer {
         self.goal_col = None;
     }
 
-    #[cfg_attr(not(feature = "gui"), allow(dead_code))]
+    #[cfg(test)]
     pub fn select_all(&mut self) {
         self.anchor = Some(0);
         self.cursor = self.text.len();

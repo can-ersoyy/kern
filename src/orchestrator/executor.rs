@@ -13,6 +13,7 @@ use crate::git::{
 };
 use crate::orchestrator::context::{prepare_handoff_prompt, prepare_prompt_for_provider};
 use crate::orchestrator::router::{RouteDecision, Subtask};
+use crate::providers::control::ControlHub;
 use crate::providers::{
     PermissionTx, ProviderAdapter, ProviderRegistry, ProviderRequest, StreamEvent, TurnOutcome,
 };
@@ -25,6 +26,32 @@ pub enum WorkerState {
     Running,
     Done,
     Failed,
+    /// The user stopped it; what it produced is kept.
+    Stopped,
+}
+
+/// How a finished turn shows in the workers list.
+fn end_state(out: &TurnOutcome) -> WorkerState {
+    if out.interrupted {
+        WorkerState::Stopped
+    } else if out.error_message.is_none() {
+        WorkerState::Done
+    } else {
+        WorkerState::Failed
+    }
+}
+
+/// A stopped turn's text, marked so the transcript says it is partial.
+fn with_stop_note(out: &TurnOutcome) -> String {
+    if !out.interrupted {
+        return out.final_text.clone();
+    }
+    let text = out.final_text.trim();
+    if text.is_empty() {
+        "[stopped by user]".to_string()
+    } else {
+        format!("{text}\n\n[stopped by user]")
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -63,6 +90,7 @@ pub struct Executor {
     registry: Arc<ProviderRegistry>,
     quota: Arc<QuotaManager>,
     permission_tx: Option<PermissionTx>,
+    control: Option<ControlHub>,
 }
 
 impl Executor {
@@ -78,7 +106,14 @@ impl Executor {
             registry,
             quota,
             permission_tx: None,
+            control: None,
         }
+    }
+
+    /// Lets the app steer and stop each turn of this run on its own.
+    pub fn with_control(mut self, control: Option<ControlHub>) -> Self {
+        self.control = control;
+        self
     }
 
     pub fn with_permission_tx(mut self, permission_tx: Option<PermissionTx>) -> Self {
@@ -105,6 +140,7 @@ impl Executor {
             allowed_tools: self.config.allowed_tools.clone(),
             sandbox: self.config.sandbox,
             permission_tx: self.permission_tx.clone(),
+            control: self.control.clone(),
         }
     }
 
@@ -319,8 +355,14 @@ impl Executor {
             }
 
             match outcome {
-                Ok(out) if !out.rate_limited && out.error_message.is_none() => {
-                    if let Some(incapable_reason) = looks_incapable_or_empty(&out) {
+                Ok(out)
+                    if out.interrupted || (!out.rate_limited && out.error_message.is_none()) =>
+                {
+                    // A turn the user stopped is not a reason to try another model.
+                    let incapable = (!out.interrupted)
+                        .then(|| looks_incapable_or_empty(&out))
+                        .flatten();
+                    if let Some(incapable_reason) = incapable {
                         if let Some(next) = candidates.get(idx + 1) {
                             let _ = tx.send(ExecEvent::Worker(WorkerUpdate {
                                 worker_id,
@@ -345,10 +387,11 @@ impl Executor {
                             self.storage
                                 .set_native_session_id(session_id, &target.provider, sid);
                     }
+                    let final_text = with_stop_note(&out);
                     let _ = self.storage.append_turn(
                         session_id,
                         "assistant",
-                        &out.final_text,
+                        &final_text,
                         Some(&target.provider),
                         Some(&target.model),
                         Some(target.effort),
@@ -366,11 +409,11 @@ impl Executor {
                         title: "Primary turn".to_string(),
                         provider: target.provider.clone(),
                         model: target.model.clone(),
-                        state: WorkerState::Done,
+                        state: end_state(&out),
                         detail: Some(format!("{}ms", out.duration_ms)),
                     }));
                     let _ = tx.send(ExecEvent::Finished {
-                        final_text: out.final_text,
+                        final_text,
                         provider: target.provider.clone(),
                         model: target.model.clone(),
                         usage: out.usage,
@@ -519,6 +562,7 @@ impl Executor {
                     allowed_tools: self.config.allowed_tools.clone(),
                     sandbox: self.config.sandbox,
                     permission_tx: self.permission_tx.clone(),
+                    control: self.control.clone(),
                     use_worktrees,
                     workspace_lock: workspace_lock.clone(),
                     tx: tx.clone(),
@@ -630,6 +674,7 @@ impl Executor {
             let changed = changed_files.to_vec();
             let handoff_turns = self.config.handoff_recent_turns;
             let target_c = target.clone();
+            let control = self.control.clone();
 
             join_set.spawn(async move {
                 let Some(adapter) = adapter else {
@@ -670,6 +715,7 @@ impl Executor {
                     allowed_tools: Vec::new(),
                     sandbox: false,
                     permission_tx: None,
+                    control,
                 };
                 let out = adapter
                     .run_turn(&worker_id, req, stx)
@@ -691,11 +737,7 @@ impl Executor {
                     title: format!("Council: {}", target_c.provider),
                     provider: target_c.provider.clone(),
                     model: target_c.model.clone(),
-                    state: if out.error_message.is_none() {
-                        WorkerState::Done
-                    } else {
-                        WorkerState::Failed
-                    },
+                    state: end_state(&out),
                     detail: out
                         .error_message
                         .clone()
@@ -720,6 +762,12 @@ impl Executor {
         for (target, out) in &results {
             if let Some(ref err) = out.error_message {
                 sections.push(format!("### {} (FAILED)\n{err}", target.display_id()));
+            } else if out.interrupted {
+                sections.push(format!(
+                    "### {} (stopped)\n{}",
+                    target.display_id(),
+                    with_stop_note(out)
+                ));
             } else {
                 sections.push(format!(
                     "### {} ({}ms)\n{}",
@@ -733,7 +781,9 @@ impl Executor {
         // Synthesize if >=2 providers succeeded and we have a synthesizer
         let succeeded: Vec<&(ModelTarget, TurnOutcome)> = results
             .iter()
-            .filter(|(_, o)| o.error_message.is_none() && !o.final_text.trim().is_empty())
+            .filter(|(_, o)| {
+                o.error_message.is_none() && !o.interrupted && !o.final_text.trim().is_empty()
+            })
             .collect();
 
         if succeeded.len() >= 2 {
@@ -787,18 +837,14 @@ impl Executor {
                             title: "Council Synthesis".to_string(),
                             provider: synth.provider.clone(),
                             model: synth.model.clone(),
-                            state: if out.error_message.is_none() {
-                                WorkerState::Done
-                            } else {
-                                WorkerState::Failed
-                            },
+                            state: end_state(&out),
                             detail: Some(format!("{}ms", out.duration_ms)),
                         }));
                         if out.error_message.is_none() && !out.final_text.trim().is_empty() {
                             sections.push(format!(
                                 "### Synthesis ({})\n{}",
                                 synth.display_id(),
-                                out.final_text.trim()
+                                with_stop_note(&out).trim()
                             ));
                         }
                     } else {
@@ -919,17 +965,25 @@ impl Executor {
             title: "1. Build".to_string(),
             provider: builder.provider.clone(),
             model: builder.model.clone(),
-            state: if build_out.error_message.is_none() {
-                WorkerState::Done
-            } else {
-                WorkerState::Failed
-            },
+            state: end_state(&build_out),
             detail: Some(format!("{}ms", build_out.duration_ms)),
         }));
 
         if let Some(err) = build_out.error_message {
             let _ = tx.send(ExecEvent::Error(format!("Builder failed: {err}")));
             return Ok(());
+        }
+        // A stopped build is not reviewed: the user is still steering it.
+        let skip_review = build_out.interrupted;
+        if skip_review {
+            let _ = tx.send(ExecEvent::Worker(WorkerUpdate {
+                worker_id: rev_wid.clone(),
+                title: "2. Cross-Review".to_string(),
+                provider: reviewer.provider.clone(),
+                model: reviewer.model.clone(),
+                state: WorkerState::Stopped,
+                detail: Some("skipped: build was stopped".to_string()),
+            }));
         }
 
         // Stage 2: Cross-provider review of the answer + live git diff
@@ -967,7 +1021,11 @@ impl Executor {
         );
 
         let mut review_section = String::new();
-        if let Some(rev_adapter) = self.registry.get(&reviewer.provider) {
+        if let Some(rev_adapter) = self
+            .registry
+            .get(&reviewer.provider)
+            .filter(|_| !skip_review)
+        {
             let (stx2, mut srx2) = mpsc::unbounded_channel();
             let fwd2 = tx.clone();
             let fwd_handle2 = tokio::spawn(async move {
@@ -1007,11 +1065,7 @@ impl Executor {
                 title: "2. Cross-Review".to_string(),
                 provider: reviewer.provider.clone(),
                 model: reviewer.model.clone(),
-                state: if rev_out.error_message.is_none() {
-                    WorkerState::Done
-                } else {
-                    WorkerState::Failed
-                },
+                state: end_state(&rev_out),
                 detail: Some(format!("{}ms", rev_out.duration_ms)),
             }));
             review_section = format!(
@@ -1019,14 +1073,15 @@ impl Executor {
                 reviewer.display_id(),
                 rev_out
                     .error_message
-                    .unwrap_or_else(|| rev_out.final_text.trim().to_string())
+                    .clone()
+                    .unwrap_or_else(|| with_stop_note(&rev_out).trim().to_string())
             );
         }
 
         let final_text = format!(
             "### Build ({})\n{}{}",
             builder.display_id(),
-            build_out.final_text.trim(),
+            with_stop_note(&build_out).trim(),
             review_section
         );
         let _ = self.storage.append_turn(
@@ -1087,6 +1142,7 @@ struct SubtaskJob {
     allowed_tools: Vec<String>,
     sandbox: bool,
     permission_tx: Option<PermissionTx>,
+    control: Option<ControlHub>,
     use_worktrees: bool,
     workspace_lock: Arc<tokio::sync::Mutex<()>>,
     tx: mpsc::UnboundedSender<ExecEvent>,
@@ -1114,6 +1170,7 @@ async fn run_subtask_job(job: SubtaskJob, st: Subtask) -> SubtaskFinished {
         allowed_tools,
         sandbox,
         permission_tx,
+        control,
         use_worktrees,
         workspace_lock,
         tx,
@@ -1217,8 +1274,9 @@ async fn run_subtask_job(job: SubtaskJob, st: Subtask) -> SubtaskFinished {
         allowed_tools,
         sandbox,
         permission_tx,
+        control,
     };
-    let out = adapter
+    let mut out = adapter
         .run_turn(&st.id, req, stx)
         .await
         .unwrap_or_else(|e| TurnOutcome {
@@ -1229,15 +1287,12 @@ async fn run_subtask_job(job: SubtaskJob, st: Subtask) -> SubtaskFinished {
 
     let _ = storage.record_usage(&st.provider, &st.model, Some(&session_id), &out.usage);
     send(
-        if out.error_message.is_none() {
-            WorkerState::Done
-        } else {
-            WorkerState::Failed
-        },
+        end_state(&out),
         out.error_message
             .clone()
             .or_else(|| Some(format!("{}ms", out.duration_ms))),
     );
+    out.final_text = with_stop_note(&out);
 
     SubtaskFinished {
         st,

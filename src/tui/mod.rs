@@ -30,6 +30,7 @@ use crate::app::state::{
     AppState, ConfigEditorState, DividerDrag, FocusPane, ModePickerState, SidebarRow, TopChip,
     UiRegions,
 };
+use crate::app::steer;
 use crate::config::{Config, RoutingMode};
 use crate::providers::{PermissionDecision, ProviderRegistry};
 use crate::quota::QuotaManager;
@@ -155,6 +156,9 @@ async fn event_loop(
 ) -> Result<()> {
     let mut spinner_tick = tokio::time::interval(Duration::from_millis(90));
     spinner_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    // Limits drift while CLIs work, here and elsewhere; check them now and then.
+    let mut quota_tick = tokio::time::interval(Duration::from_secs(10));
+    quota_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut dirty = true;
 
     loop {
@@ -186,6 +190,10 @@ async fn event_loop(
                     handle_bg_msg(app, more, &storage, registry, quota, &bg_tx);
                 }
                 dirty = true;
+            }
+            _ = quota_tick.tick() => {
+                let max_age = quota_max_age(app);
+                refresh_quotas_if_older(app, quota, &bg_tx, max_age);
             }
             _ = spinner_tick.tick() => {
                 if app.busy || app.agents_running() {
@@ -863,6 +871,27 @@ fn handle_key(
         if let Some(id) = app.selected_agent.clone() {
             agents::refresh_diff(app, &id, bg_tx);
         }
+        return;
+    }
+    // Ctrl+T picks which running worker a btw (Enter) or Ctrl+X goes to.
+    if ctrl && key.code == KeyCode::Char('t') && app.selected_agent.is_none() {
+        app.cycle_stream_target();
+        app.status_message = match app.target_worker() {
+            Some(w) => format!(
+                "Enter sends a btw to {} ({}), Ctrl+X stops it",
+                w.title, w.provider
+            ),
+            None if app.busy => "Enter queues for after the run".to_string(),
+            None => "Nothing is running".to_string(),
+        };
+        return;
+    }
+    // Ctrl+X stops only the picked worker, or the agent on screen.
+    if ctrl && key.code == KeyCode::Char('x') {
+        let targets = steer::default_targets(app);
+        let one =
+            app.selected_agent.is_some() || app.target_worker().is_some() || targets.len() == 1;
+        steer::stop(app, if one { targets } else { Vec::new() }, bg_tx);
         return;
     }
     if ctrl && key.code == KeyCode::Char('g') {

@@ -462,21 +462,17 @@ fn usage_lines(app: &AppState, width: usize) -> Vec<Line<'static>> {
             ("missing".to_string(), RED)
         } else if outside_tier {
             ("not in tier".to_string(), FAINT)
-        } else if q.cooldown.is_some() {
-            ("cooling down".to_string(), AMBER)
-        } else if let Some(left) = left {
-            let color = if left > 0.4 {
-                GREEN
-            } else if left > 0.15 {
-                AMBER
-            } else {
-                RED
-            };
-            (format!("{:.0}%", left * 100.0), color)
-        } else if q.eligible {
-            ("ready".to_string(), GREEN)
-        } else {
+        } else if let Some(cd) = q.cooldown.as_ref() {
+            (
+                format!("cooling down {}", short_until(cd.cooldown_until)),
+                AMBER,
+            )
+        } else if !q.eligible {
             ("unavailable".to_string(), AMBER)
+        } else if let Some(left) = left {
+            ("ready".to_string(), fraction_color(left))
+        } else {
+            ("ready".to_string(), GREEN)
         };
         lines.push(row(
             width,
@@ -487,17 +483,102 @@ fn usage_lines(app: &AppState, width: usize) -> Vec<Line<'static>> {
             vec![Span::styled(format!(" {note} "), fg(FAINT))],
             Style::default(),
         ));
-        if let (false, Some(left)) = (outside_tier, left) {
-            let bar = width.saturating_sub(5);
-            let filled = (left * bar as f64).round() as usize;
+        if outside_tier || !q.installed {
+            continue;
+        }
+        // Each limit on its own line: a 5-hour window and a weekly one run out separately.
+        let label_w = q
+            .buckets
+            .iter()
+            .map(|b| bucket_label(&b.label).chars().count())
+            .max()
+            .unwrap_or(0)
+            .min(12);
+        for b in &q.buckets {
+            let frac = b.remaining_fraction.clamp(0.0, 1.0);
+            let pct = format!("{:>4.0}%", frac * 100.0);
+            let reset = b
+                .reset_time
+                .map(|t| format!(" ↻{}", short_until(t)))
+                .unwrap_or_default();
+            let fixed = 3 + label_w + 1 + pct.chars().count();
+            let (bar, reset) = match width.checked_sub(fixed + reset.chars().count()) {
+                Some(bar) if bar >= 4 => (bar, reset),
+                _ => (width.saturating_sub(fixed).max(1), String::new()),
+            };
+            let filled = (frac * bar as f64).round() as usize;
+            let c = fraction_color(frac);
             lines.push(Line::from(vec![
                 Span::raw("   "),
-                Span::styled("━".repeat(filled), fg(color)),
+                Span::styled(
+                    format!(
+                        "{:<label_w$} ",
+                        truncate_str(&bucket_label(&b.label), label_w)
+                    ),
+                    fg(DIM),
+                ),
+                Span::styled("━".repeat(filled), fg(c)),
                 Span::styled("─".repeat(bar - filled), fg(BORDER)),
+                Span::styled(pct, fg(c)),
+                Span::styled(reset, fg(FAINT)),
             ]));
+        }
+        if q.buckets.is_empty() {
+            // No limits reported yet: what kern itself has spent, per window.
+            let spent = format!(
+                "5h {} · week {} tok",
+                short_count(q.five_hour_tokens),
+                short_count(q.weekly_tokens)
+            );
+            lines.push(Line::from(vec![
+                Span::raw("   "),
+                Span::styled(truncate_str(&spent, width.saturating_sub(3)), fg(FAINT)),
+            ]));
+            if let Some(left) = left {
+                let bar = width.saturating_sub(9).max(1);
+                let filled = (left * bar as f64).round() as usize;
+                lines.push(Line::from(vec![
+                    Span::raw("   "),
+                    Span::styled("━".repeat(filled), fg(fraction_color(left))),
+                    Span::styled("─".repeat(bar - filled), fg(BORDER)),
+                    Span::styled(format!("{:>4.0}%", left * 100.0), fg(FAINT)),
+                ]));
+            }
         }
     }
     lines
+}
+
+fn fraction_color(left: f64) -> Color {
+    if left > 0.4 {
+        GREEN
+    } else if left > 0.15 {
+        AMBER
+    } else {
+        RED
+    }
+}
+
+fn bucket_label(label: &str) -> String {
+    label.replace("weekly", "week")
+}
+
+/// Time until `t`, shortly: 45m, 3h, 2d.
+fn short_until(t: chrono::DateTime<chrono::Utc>) -> String {
+    let mins = (t - chrono::Utc::now()).num_minutes().max(0);
+    match mins {
+        m if m < 60 => format!("{m}m"),
+        m if m < 48 * 60 => format!("{}h", m / 60),
+        m => format!("{}d", m / (24 * 60)),
+    }
+}
+
+fn short_count(n: u64) -> String {
+    match n {
+        n if n >= 1_000_000 => format!("{:.1}M", n as f64 / 1e6),
+        n if n >= 1_000 => format!("{}k", n / 1000),
+        n => n.to_string(),
+    }
 }
 
 fn user_lines(lines: &mut Vec<Line<'static>>, text: &str) {
@@ -641,9 +722,13 @@ fn main_transcript(app: &AppState, width: usize) -> Vec<Line<'static>> {
         .busy_started_at
         .map(|t| format!("{}s", t.elapsed().as_secs()))
         .unwrap_or_default();
+    let target = app.target_worker().map(|w| w.worker_id.clone());
     for ws in &app.live_streams {
         let detail = ws.detail.clone().unwrap_or_default();
-        let (mark, color, status) = match ws.state {
+        let (mark, color, mut status) = match ws.state {
+            WorkerState::Running if app.stopping.contains(&ws.worker_id) => {
+                (spin, RED, format!("stopping {elapsed}"))
+            }
             WorkerState::Queued => ("○", FAINT, "queued".to_string()),
             WorkerState::Running if !ws.text.is_empty() => {
                 (spin, AMBER, format!("writing {elapsed}"))
@@ -654,7 +739,11 @@ fn main_transcript(app: &AppState, width: usize) -> Vec<Line<'static>> {
             WorkerState::Running => (spin, AMBER, format!("working {elapsed}")),
             WorkerState::Done => ("●", GREEN, format!("done {detail}")),
             WorkerState::Failed => ("✕", RED, format!("failed {detail}")),
+            WorkerState::Stopped => ("■", DIM, "stopped".to_string()),
         };
+        if target.as_deref() == Some(ws.worker_id.as_str()) {
+            status.push_str(" · ◀ Enter: btw · Ctrl+X: stop");
+        }
         lines.push(reply_header(
             color,
             mark,
@@ -704,11 +793,17 @@ fn agent_transcript(app: &AppState, agent: &AgentTask, width: usize) -> Vec<Line
     if agent.state == AgentState::Running {
         close_tools(&mut lines, after_tool);
         let live = app.agent_live.get(&agent.id);
+        let stopping = app.stopping.contains(&agent.id);
         lines.push(reply_header(
-            AMBER,
+            if stopping { RED } else { AMBER },
             SPINNER[app.spinner_frame % SPINNER.len()],
             agent.provider.clone(),
-            if live.is_some() { "writing" } else { "working" }.to_string(),
+            match (stopping, live.is_some()) {
+                (true, _) => "stopping",
+                (false, true) => "writing",
+                (false, false) => "working",
+            }
+            .to_string(),
         ));
         if let Some(text) = live {
             lines.extend(markdown::render(text));
@@ -864,13 +959,37 @@ fn render_center_pane(frame: &mut Frame, area: Rect, app: &mut AppState) {
     }
 
     let target = match app.viewed_agent() {
+        Some(a) if a.state == AgentState::Running => {
+            format!(" btw to {} · Esc stops it ", truncate_str(&a.title, 24))
+        }
         Some(a) => format!(" to agent: {} ", truncate_str(&a.title, 28)),
-        None if app.busy => " Enter queues · Esc stops ".to_string(),
+        None if app.busy => match app.target_worker() {
+            Some(w) if app.control.is_steerable(&w.worker_id) => format!(
+                " btw to {} ({}) · Ctrl+T next · Ctrl+X stops it ",
+                truncate_str(&w.title, 20),
+                w.provider
+            ),
+            Some(w) => format!(
+                " {} reads no btw mid-turn: Enter queues · Ctrl+X stops it ",
+                w.provider
+            ),
+            None if !app.live_workers().is_empty() => {
+                " Enter queues · Ctrl+T pick a worker to message/stop · Esc stops all ".to_string()
+            }
+            None => " Enter queues · Esc stops ".to_string(),
+        },
         None => " to main chat · Ctrl+P new agent ".to_string(),
     };
     let text_lines: Vec<Line> = if app.input.text().is_empty() {
-        let hint = if app.selected_agent.is_some() {
+        let hint = if app
+            .viewed_agent()
+            .is_some_and(|a| a.state == AgentState::Running)
+        {
+            "Tell this agent something while it works…"
+        } else if app.selected_agent.is_some() {
             "Follow up with this agent…"
+        } else if app.target_worker().is_some() {
+            "Tell this worker something while it works…"
         } else {
             "Ask anything · / commands · @ files"
         };
@@ -990,13 +1109,16 @@ fn render_right_pane(frame: &mut Frame, area: Rect, app: &mut AppState) {
         for w in &app.workers {
             let color = match w.state {
                 WorkerState::Queued => FAINT,
+                WorkerState::Running if app.stopping.contains(&w.worker_id) => RED,
                 WorkerState::Running => AMBER,
                 WorkerState::Done => GREEN,
                 WorkerState::Failed => RED,
+                WorkerState::Stopped => DIM,
             };
             let detail = w.detail.as_deref().unwrap_or_default();
+            let picked = app.stream_target.as_deref() == Some(w.worker_id.as_str());
             lines.push(Line::from(vec![
-                Span::styled(" ● ", fg(color)),
+                Span::styled(if picked { " ▶ " } else { " ● " }, fg(color)),
                 Span::styled(format!("{} ", w.title), fg(TEXT)),
                 Span::styled(format!("{}:{} {detail}", w.provider, w.model), fg(FAINT)),
             ]));

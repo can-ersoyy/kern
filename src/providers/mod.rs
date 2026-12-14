@@ -1,5 +1,6 @@
 pub mod agy;
 pub mod claude;
+pub mod control;
 pub mod opencode;
 
 use std::collections::HashMap;
@@ -43,6 +44,8 @@ pub struct ProviderRequest {
     pub allowed_tools: Vec<String>,
     pub sandbox: bool,
     pub permission_tx: Option<PermissionTx>,
+    /// Where the app sends btw messages and stop requests for this turn, keyed by worker id.
+    pub control: Option<control::ControlHub>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -54,6 +57,8 @@ pub struct TurnOutcome {
     pub rate_limited: bool,
     pub rate_limit_retry_after_secs: Option<u64>,
     pub error_message: Option<String>,
+    /// The user stopped this turn; what it produced so far is kept.
+    pub interrupted: bool,
 }
 
 #[allow(dead_code)]
@@ -93,6 +98,16 @@ pub enum StreamEvent {
     Failed {
         worker_id: String,
         error: String,
+    },
+    /// A btw message that reached the turn too late to be read; it should run as a follow-up.
+    SteerUnsent {
+        worker_id: String,
+        text: String,
+    },
+    /// Usage limits the CLI reported mid-turn, one bucket per window (5h, weekly, ...).
+    Limits {
+        provider: String,
+        buckets: Vec<QuotaBucket>,
     },
 }
 

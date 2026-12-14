@@ -11,8 +11,6 @@ chrono = { version = "0.4", features = ["serde"] }
 clap = { version = "4.5", features = ["derive"] }
 crossterm = "0.28"
 directories = "6.0"
-gpui = { package = "gpui-ce", version = "0.3.0", default-features = false, features = ["wayland", "font-kit", "image-default-formats"], optional = true }
-gpui_platform = { package = "gpui_ce_platform", version = "0.3.0", default-features = false, features = ["wayland"], optional = true }
 ratatui = { version = "0.29", features = ["unstable-rendered-line-info"] }
 rusqlite = { version = "0.32", features = ["bundled"] }
 serde = { version = "1.0", features = ["derive"] }
@@ -21,11 +19,6 @@ thiserror = "2.0"
 tokio = { version = "1.43", features = ["rt-multi-thread", "macros", "process", "io-util", "sync", "time"] }
 toml = "0.8"
 uuid = { version = "1.11", features = ["v4"] }
-
-[features]
-default = ["gui"]
-# The desktop window (`kern gui`). Leave it out for a much faster, terminal-only build.
-gui = ["dep:gpui", "dep:gpui_platform"]
 
 [dev-dependencies]
 tempfile = "3.15"

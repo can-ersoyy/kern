@@ -1,4 +1,5 @@
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
@@ -57,6 +58,17 @@ pub struct QuotaManager {
     config: Config,
     storage: Storage,
     registry: Arc<ProviderRegistry>,
+    /// Limits the CLIs reported during their turns, by provider, for those that have no usage
+    /// command to ask.
+    observed: Mutex<HashMap<String, Vec<QuotaBucket>>>,
+}
+
+/// Puts `bucket` in place of the one for the same window.
+pub fn merge_bucket(buckets: &mut Vec<QuotaBucket>, bucket: QuotaBucket) {
+    match buckets.iter_mut().find(|b| b.label == bucket.label) {
+        Some(b) => *b = bucket,
+        None => buckets.push(bucket),
+    }
 }
 
 impl QuotaManager {
@@ -65,7 +77,31 @@ impl QuotaManager {
             config,
             storage,
             registry,
+            observed: Mutex::new(HashMap::new()),
         }
+    }
+
+    /// Remembers limits a CLI reported mid-turn.
+    pub fn record_observed(&self, provider: &str, buckets: &[QuotaBucket]) {
+        let mut observed = self.observed.lock().unwrap_or_else(|e| e.into_inner());
+        let known = observed.entry(provider.to_string()).or_default();
+        for b in buckets {
+            merge_bucket(known, b.clone());
+        }
+    }
+
+    /// Reported limits that still hold: a window that has reset says nothing anymore.
+    fn observed_for(&self, provider: &str, now: DateTime<Utc>) -> Vec<QuotaBucket> {
+        let observed = self.observed.lock().unwrap_or_else(|e| e.into_inner());
+        observed
+            .get(provider)
+            .map(|list| {
+                list.iter()
+                    .filter(|b| b.reset_time.is_none_or(|t| t > now))
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default()
     }
 
     pub async fn snapshot(&self) -> Vec<ProviderQuotaStatus> {
@@ -127,7 +163,7 @@ impl QuotaManager {
 
             let cooldown = self.storage.active_cooldown(&name).ok().flatten();
 
-            let (buckets, today_cost_usd, today_tokens, note) = match probe {
+            let (mut buckets, today_cost_usd, today_tokens, note) = match probe {
                 Some(LiveQuotaProbe {
                     buckets,
                     today_cost_usd,
@@ -146,6 +182,12 @@ impl QuotaManager {
                     None,
                 ),
             };
+
+            if buckets.is_empty() {
+                buckets = self.observed_for(&name, now);
+            }
+            // Shortest window first: 5h before weekly.
+            buckets.sort_by_key(|b| !b.window.starts_with("5h"));
 
             let mut fractions: Vec<f64> = buckets.iter().map(|b| b.remaining_fraction).collect();
             if let Some(budget) = daily_budget {

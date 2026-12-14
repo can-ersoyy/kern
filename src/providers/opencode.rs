@@ -10,6 +10,9 @@ use tokio::process::Command;
 use tokio::sync::mpsc;
 
 use crate::config::PermissionMode;
+use crate::providers::control::{
+    next_command, send_interrupt_signal, sleep_until, TurnCommand, STOP_GRACE,
+};
 use crate::providers::{
     extract_json_object, looks_like_rate_limit, LiveQuotaProbe, ProviderAdapter, ProviderRequest,
     StreamEvent, TurnOutcome,
@@ -271,7 +274,29 @@ impl ProviderAdapter for OpenCodeAdapter {
         let mut last_tool_name = String::new();
         let mut loop_aborted = false;
 
-        while let Ok(Some(line)) = reader.next_line().await {
+        // opencode reads no input mid-turn, so it can be stopped but not steered.
+        let mut control = req.control.as_ref().map(|hub| hub.attach(worker_id, false));
+        let mut kill_at = None;
+        loop {
+            let line = tokio::select! {
+                line = reader.next_line() => match line {
+                    Ok(Some(line)) => line,
+                    _ => break,
+                },
+                cmd = next_command(&mut control) => {
+                    if cmd == TurnCommand::Interrupt && !outcome.interrupted {
+                        outcome.interrupted = true;
+                        send_interrupt_signal(&child).await;
+                        kill_at = Some(tokio::time::Instant::now() + STOP_GRACE);
+                    }
+                    continue;
+                }
+                _ = sleep_until(kill_at) => {
+                    kill_at = None;
+                    let _ = child.start_kill();
+                    continue;
+                }
+            };
             for ev in parse_opencode_stream_line(&line, worker_id, &mut outcome) {
                 if let StreamEvent::ToolActivity { ref name, .. } = ev {
                     total_tool_calls += 1;
@@ -294,10 +319,15 @@ impl ProviderAdapter for OpenCodeAdapter {
             }
         }
 
+        drop(control);
         let status = child.wait().await?;
         let stderr_text = stderr_handle.await.unwrap_or_default();
         outcome.duration_ms = start.elapsed().as_millis() as u64;
 
+        if outcome.interrupted {
+            outcome.error_message = None;
+            return Ok(outcome);
+        }
         if loop_aborted {
             outcome.error_message = Some(format!(
                 "aborted tool-call loop ({total_tool_calls} tool calls without finishing)"

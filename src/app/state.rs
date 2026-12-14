@@ -11,6 +11,7 @@ use crate::config::{Config, EffortLevel, ModelTarget, PermissionMode, RoutingMod
 use crate::git::{DiffFile, GitSnapshot};
 use crate::orchestrator::executor::{WorkerState, WorkerUpdate};
 use crate::orchestrator::router::RouteDecision;
+use crate::providers::control::ControlHub;
 use crate::providers::{PermissionDecision, ToolPermissionRequest};
 use crate::quota::ProviderQuotaStatus;
 use crate::setup::ProviderSetupInfo;
@@ -285,7 +286,7 @@ pub struct AutocompleteState {
     pub selected_idx: usize,
 }
 
-const SLASH_COMMANDS: &[(&str, &str)] = &[
+pub(crate) const SLASH_COMMANDS: &[(&str, &str)] = &[
     (
         "/task",
         "Run on a parallel agent (/task [cli[:model]] <task>)",
@@ -349,8 +350,15 @@ const SLASH_COMMANDS: &[(&str, &str)] = &[
     ),
     ("/setup", "Open the 3-step CLI setup wizard"),
     ("/clear", "Clear visible chat stream"),
-    ("/stop", "Stop active execution immediately (Esc)"),
-    ("/help", "Show usage guide and shortcuts"),
+    (
+        "/stop",
+        "Stop everything (Esc), or one worker/agent (/stop <agent|cli>)",
+    ),
+    (
+        "/btw",
+        "Message a running agent mid-turn (/btw [agent|cli|all] <text>)",
+    ),
+    ("/help", "Shortcuts, or ask about kern (/help <question>)"),
     ("/quit", "Exit kern"),
 ];
 
@@ -443,6 +451,8 @@ pub struct AppState {
     pub last_used_target: Option<String>,
     pub session_cost_usd: f64,
     pub quotas: Vec<ProviderQuotaStatus>,
+    /// When limits were last asked for, so they are refreshed neither too rarely nor twice.
+    pub quotas_requested_at: Option<Instant>,
     pub discovered_models: Vec<ModelTarget>,
     pub setup_infos: Vec<ProviderSetupInfo>,
     pub setup_wizard: SetupWizardState,
@@ -477,6 +487,14 @@ pub struct AppState {
     pub allowed_session_tools: HashSet<String>,
     pub queued_prompts: VecDeque<String>,
     pub active_abort: Option<AbortHandle>,
+    /// Live control of running turns: btw messages, and stopping one worker or agent.
+    pub control: ControlHub,
+    /// Workers and agents asked to stop that have not finished yet.
+    pub stopping: HashSet<String>,
+    /// btw messages for agents whose CLI cannot read them mid-turn; sent when the turn ends.
+    pub agent_followups: HashMap<String, Vec<String>>,
+    /// The main-chat worker that Enter (btw) and Ctrl+X (stop) aim at while a run is busy.
+    pub stream_target: Option<String>,
     pub current_run_id: u64,
     pub busy: bool,
     pub status_message: String,
@@ -587,6 +605,7 @@ impl AppState {
             last_used_target,
             session_cost_usd,
             quotas: Vec::new(),
+            quotas_requested_at: None,
             discovered_models: Vec::new(),
             setup_infos,
             setup_wizard,
@@ -617,6 +636,10 @@ impl AppState {
             allowed_session_tools: HashSet::new(),
             queued_prompts: VecDeque::new(),
             active_abort: None,
+            control: ControlHub::default(),
+            stopping: HashSet::new(),
+            agent_followups: HashMap::new(),
+            stream_target: None,
             current_run_id: 0,
             busy: false,
             status_message: "Ready".to_string(),
@@ -883,7 +906,44 @@ impl AppState {
         true
     }
 
+    /// Main-chat workers whose turn is running now and can take a btw or be stopped.
+    pub fn live_workers(&self) -> Vec<&WorkerUpdate> {
+        self.workers
+            .iter()
+            .filter(|w| w.state == WorkerState::Running && self.control.is_live(&w.worker_id))
+            .collect()
+    }
+
+    /// The worker Enter and Ctrl+X aim at, if it is still running.
+    pub fn target_worker(&self) -> Option<&WorkerUpdate> {
+        let id = self.stream_target.as_deref()?;
+        self.live_workers().into_iter().find(|w| w.worker_id == id)
+    }
+
+    /// Steps the btw/stop target through the running workers, then back to none.
+    pub fn cycle_stream_target(&mut self) {
+        let live: Vec<String> = self
+            .live_workers()
+            .iter()
+            .map(|w| w.worker_id.clone())
+            .collect();
+        let at = self
+            .stream_target
+            .as_deref()
+            .and_then(|id| live.iter().position(|w| w == id));
+        self.stream_target = match at {
+            None => live.first().cloned(),
+            Some(i) => live.get(i + 1).cloned(),
+        };
+    }
+
     pub fn upsert_worker(&mut self, update: WorkerUpdate) {
+        if update.state != WorkerState::Running {
+            self.stopping.remove(&update.worker_id);
+            if self.stream_target.as_deref() == Some(update.worker_id.as_str()) {
+                self.stream_target = None;
+            }
+        }
         if let Some(&idx) = self.worker_index.get(&update.worker_id) {
             self.workers[idx] = update.clone();
         } else {
@@ -941,6 +1001,10 @@ impl AppState {
     }
 
     pub fn clear_workers(&mut self) {
+        for w in &self.workers {
+            self.stopping.remove(&w.worker_id);
+        }
+        self.stream_target = None;
         self.workers.clear();
         self.worker_index.clear();
         self.live_streams.clear();
@@ -1127,17 +1191,22 @@ pub fn build_usage_guide(config: &Config, setup_infos: &[ProviderSetupInfo]) -> 
            Alt+↑ ↓           switch main chat / agents\n\
            Ctrl+G, /merge    merge the agent into your files\n\
            /discard          delete the viewed agent\n\n\
+         While work runs\n\
+           /btw [who] …      tell a running agent something mid-turn\n\
+           Ctrl+T            pick a worker; Enter then sends it a btw\n\
+           Ctrl+X, /stop who stop one worker or agent, not the rest\n\n\
          Modes\n\
            /multi /council /pipeline /single [cli:model]\n\
            F2 picker · F4 tier · Shift+Tab permissions\n\n\
          Keys\n\
            Enter             send, queues while busy\n\
            Shift+Enter       newline (also Ctrl+J)\n\
-           Esc               stop\n\
+           Esc               stop everything\n\
            F3 · Ctrl+Y       select text · copy last reply\n\
            F5 F6 · F7        side panels · zoom diff\n\
            F8 · Tab          settings · move focus\n\
-           @ and /           complete files and commands"
+           @ and /           complete files and commands\n\
+           /help <question>  ask how to do something in kern"
     )
 }
 
