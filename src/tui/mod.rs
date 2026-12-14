@@ -66,10 +66,11 @@ pub async fn run_tui(
     // Without this, terminals report Shift+Enter as a plain Enter. Must run before the
     // input thread starts, since the support query reads from the terminal.
     let enhanced_keys = matches!(supports_keyboard_enhancement(), Ok(true));
+    app.keyboard_release_events = enhanced_keys;
     if enhanced_keys {
         execute!(
             stdout,
-            PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)
+            PushKeyboardEnhancementFlags(enhanced_key_flags())
         )?;
     }
     let backend = CrosstermBackend::new(stdout);
@@ -141,6 +142,16 @@ pub async fn run_tui(
     res
 }
 
+/// Keyboard enhancements pushed at startup: Shift+Enter detection, plus key release events
+/// that hands-free hold-to-talk relies on.
+fn enhanced_key_flags() -> KeyboardEnhancementFlags {
+    KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES
+        | KeyboardEnhancementFlags::REPORT_EVENT_TYPES
+        // Without this, Space and modifier (Ctrl) releases are never reported, so
+        // push-to-talk could not detect the key being let go.
+        | KeyboardEnhancementFlags::REPORT_ALL_KEYS_AS_ESCAPE_CODES
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn event_loop(
     terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
@@ -200,7 +211,12 @@ async fn event_loop(
                 refresh_quotas_if_older(app, quota, &bg_tx, max_age);
             }
             _ = spinner_tick.tick() => {
-                if app.busy || app.agents_running() {
+                crate::app::voice::enforce_limit(app, &bg_tx);
+                if app.busy
+                    || app.agents_running()
+                    || app.voice.is_active()
+                    || app.voice_setup.installing
+                {
                     app.spinner_frame = app.spinner_frame.wrapping_add(1);
                     dirty = true;
                 }
@@ -313,7 +329,7 @@ fn run_external_config_editor(
     if enhanced_keys {
         let _ = execute!(
             terminal.backend_mut(),
-            PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)
+            PushKeyboardEnhancementFlags(enhanced_key_flags())
         );
     }
     let _ = terminal.clear();
@@ -372,6 +388,7 @@ fn process_input_event(
                 app.mode_picker.filter.push_str(text.trim());
                 app.mode_picker.selected_target_idx = 0;
             } else if app.permissions.is_empty()
+                && app.questions.is_empty()
                 && app.pending_plan.is_none()
                 && !app.setup_wizard.open
             {
@@ -396,6 +413,10 @@ fn handle_mouse(
     match mouse.kind {
         MouseEventKind::Down(MouseButton::Left) => {
             app.chat_selection = None;
+            if !app.questions.is_empty() {
+                click_question(app, col, row, bg_tx);
+                return;
+            }
             if app.setup_wizard.open || !app.permissions.is_empty() {
                 return;
             }
@@ -703,6 +724,41 @@ fn click_sidebar(
     app.focus = FocusPane::Center;
 }
 
+/// Picks the option under a click. A click outside the picker does nothing, so it cannot
+/// dismiss a question by accident.
+fn click_question(app: &mut AppState, col: u16, row: u16, bg_tx: &mpsc::UnboundedSender<BgMsg>) {
+    let list = app.regions.question_list_pane;
+    if !UiRegions::contains(list, col, row) || row <= list.y || row + 1 >= list.y + list.height {
+        return;
+    }
+    let Some(pending) = app.questions.front_mut() else {
+        return;
+    };
+    let visible = list.height.saturating_sub(2) as usize;
+    let index = pending.visible_range(visible).start + (row - list.y - 1) as usize;
+    if index >= pending.ticked.len() {
+        return;
+    }
+    pending.cursor = index;
+    answer_or_tick(app, index, bg_tx);
+}
+
+/// What a pick does: a multi-select ticks the option, a single choice answers at once.
+fn answer_or_tick(app: &mut AppState, index: usize, bg_tx: &mpsc::UnboundedSender<BgMsg>) {
+    let multi = app
+        .questions
+        .front()
+        .and_then(|p| p.current())
+        .is_some_and(|q| q.multi_select);
+    if multi {
+        if let Some(pending) = app.questions.front_mut() {
+            pending.toggle(index);
+        }
+    } else {
+        answer_question(app, bg_tx);
+    }
+}
+
 fn select_diff_file_at_row(app: &mut AppState, row: u16) {
     let total_files = app.diff_files().len();
     if total_files == 0 {
@@ -721,6 +777,60 @@ fn select_diff_file_at_row(app: &mut AppState, row: u16) {
     }
 }
 
+/// Keys for the question picker: move with ↑/↓ or j/k, pick with a number, Enter or a click,
+/// Space ticks a multi-select option, Esc skips.
+fn handle_question_key(app: &mut AppState, key: KeyEvent, bg_tx: &mpsc::UnboundedSender<BgMsg>) {
+    // A digit typed into the prompt a moment ago must not answer the picker.
+    if matches!(key.code, KeyCode::Char(_))
+        && app
+            .last_typed
+            .is_some_and(|t| t.elapsed() < Duration::from_millis(800))
+    {
+        app.status_message = "Question waiting: pause, then pick an option".to_string();
+        return;
+    }
+    match key.code {
+        KeyCode::Up | KeyCode::Char('k') => {
+            if let Some(p) = app.questions.front_mut() {
+                p.move_cursor(-1);
+            }
+        }
+        KeyCode::Down | KeyCode::Char('j') => {
+            if let Some(p) = app.questions.front_mut() {
+                p.move_cursor(1);
+            }
+        }
+        KeyCode::Char(' ') => {
+            let multi = app
+                .questions
+                .front()
+                .and_then(|p| p.current())
+                .is_some_and(|q| q.multi_select);
+            if let (true, Some(p)) = (multi, app.questions.front_mut()) {
+                let cursor = p.cursor;
+                p.toggle(cursor);
+            }
+        }
+        KeyCode::Char(c @ '1'..='9') => {
+            let index = c as usize - '1' as usize;
+            let count = app
+                .questions
+                .front()
+                .and_then(|p| p.current())
+                .map_or(0, |q| q.options.len());
+            if index < count {
+                if let Some(p) = app.questions.front_mut() {
+                    p.cursor = index;
+                }
+                answer_or_tick(app, index, bg_tx);
+            }
+        }
+        KeyCode::Enter => answer_question(app, bg_tx),
+        KeyCode::Esc => dismiss_question(app),
+        _ => {}
+    }
+}
+
 fn handle_key(
     app: &mut AppState,
     key: KeyEvent,
@@ -729,11 +839,20 @@ fn handle_key(
     quota: &mut Arc<QuotaManager>,
     bg_tx: &mpsc::UnboundedSender<BgMsg>,
 ) {
+    // Hands-free mode sees releases too (hold-to-talk), so it runs before the release check.
+    if crate::app::voice::handle_key(app, key, bg_tx) {
+        return;
+    }
     if key.kind == KeyEventKind::Release {
         return;
     }
     if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
         app.should_quit = true;
+        return;
+    }
+
+    if !app.questions.is_empty() {
+        handle_question_key(app, key, bg_tx);
         return;
     }
 
@@ -759,6 +878,11 @@ fn handle_key(
 
     if app.config_editor.open {
         handle_config_editor_key(app, key, storage, registry, quota, bg_tx);
+        return;
+    }
+
+    if app.voice_setup.open {
+        handle_voice_setup_key(app, key, bg_tx);
         return;
     }
 
@@ -1268,6 +1392,64 @@ fn handle_diff_key(
         KeyCode::Char('r') => {
             spawn_refresh(quota.clone(), app.workspace.clone(), bg_tx.clone());
             app.status_message = "Refreshing git diff & quotas...".to_string();
+        }
+        _ => {}
+    }
+}
+
+fn handle_voice_setup_key(
+    app: &mut AppState,
+    key: KeyEvent,
+    bg_tx: &mpsc::UnboundedSender<BgMsg>,
+) {
+    let presets = &crate::app::voice_setup::MODEL_PRESETS;
+    match key.code {
+        KeyCode::Esc => {
+            app.voice_setup.open = false;
+        }
+        KeyCode::Up | KeyCode::Char('k') if !app.voice_setup.installing => {
+            app.voice_setup.selected_model_idx =
+                app.voice_setup.selected_model_idx.saturating_sub(1);
+        }
+        KeyCode::Down | KeyCode::Char('j') if !app.voice_setup.installing => {
+            if app.voice_setup.selected_model_idx + 1 < presets.len() {
+                app.voice_setup.selected_model_idx += 1;
+            }
+        }
+        KeyCode::Char(c @ '1'..='4') if !app.voice_setup.installing => {
+            let idx = (c as usize) - ('1' as usize);
+            if idx < presets.len() {
+                app.voice_setup.selected_model_idx = idx;
+            }
+        }
+        KeyCode::Char('r') if !app.voice_setup.installing => {
+            app.voice_setup.refresh(&app.config.voice);
+            app.voice_setup.error = None;
+            app.status_message = if app.voice_setup.diagnostics.is_ready() {
+                "Hands free ready! Press [s] to start".to_string()
+            } else {
+                "Re-scanned voice dependencies".to_string()
+            };
+        }
+        KeyCode::Char('s') if !app.voice_setup.installing && app.voice_setup.diagnostics.is_ready() => {
+            app.voice_setup.open = false;
+            crate::app::voice::start(app, crate::app::voice::VoiceMode::Toggle, bg_tx);
+        }
+        KeyCode::Enter | KeyCode::Char('i') if !app.voice_setup.installing => {
+            let diag = &app.voice_setup.diagnostics;
+            if diag.is_ready() {
+                app.voice_setup.open = false;
+                crate::app::voice::start(app, crate::app::voice::VoiceMode::Toggle, bg_tx);
+            } else {
+                app.voice_setup.installing = true;
+                app.voice_setup.error = None;
+                app.voice_setup.progress_lines.clear();
+                crate::app::voice_setup::spawn_install(
+                    app.config.voice.clone(),
+                    app.voice_setup.selected_model_idx,
+                    bg_tx.clone(),
+                );
+            }
         }
         _ => {}
     }

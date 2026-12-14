@@ -65,10 +65,36 @@ You don't have to wait for a turn to finish, or stop everything, to change cours
 - **Clean stops**: kern asks the CLI to end the turn the way Ctrl+C would, so its session can be resumed and what it wrote so far is kept. A CLI that hasn't exited after a few seconds is ended. Stopping an agent a second time ends it at once.
 - `Esc` still stops the whole main-chat run immediately.
 
+### Hands Free Mode (voice to text)
+
+Dictate a prompt instead of typing it.
+
+- **Hold `Ctrl+Space`** to talk, then release to turn the speech into text. The text lands in the composer, and you press Enter to send it.
+- **`/voice`** starts listening, and `/voice` again (or `Ctrl+Space`) stops and transcribes. Use it in terminals that can't report key release.
+- While it listens, the composer's top border shows `● hands free · listening...` with an animated `...`. `Esc` cancels without transcribing.
+- Speech is transcribed locally with [whisper.cpp](https://github.com/ggml-org/whisper.cpp). Audio never leaves your machine.
+
+Setup:
+
+1. Install a recorder: `pw-record` (pipewire), `parecord` (pulseaudio) or `arecord` (alsa-utils). kern picks the first one it finds.
+2. Install whisper.cpp so that `whisper-cli` is on your PATH, and download a ggml model (for example `ggml-base.en.bin`).
+3. Point kern at them in `config.toml`:
+
+```toml
+[voice]
+model = "/home/you/models/ggml-base.en.bin"
+# language = "auto"     # or e.g. "en"
+# max_seconds = 60      # longer clips are transcribed automatically
+# recorder = "arecord" # force a specific recorder
+# whisper_bin = "whisper-cli"
+```
+
+If something is missing, the status line says what to install and kern keeps running.
+
 ### Permissions & Safety
 
 - **3 Permission Modes** (`Shift+Tab` or `/mode`):
-  - **`PLAN`** (`ask`): Read-only across all providers.
+  - **`PLAN`** (`ask`): Read-only across all providers. When the agent offers choices (a plan's options, or a question it asks), a picker opens: `↑`/`↓` or a number to choose, `Enter` to send it, `Esc` to type your own reply instead. Claude asks its questions and plan approval (`ExitPlanMode`) the same way; approving the plan lets its edits run through the usual dialog.
   - **`CODE`** (`code`): Auto-approves edits. Claude's other tool requests appear as a dialog (`y` once, `a` for the session, `n` deny), queued when several agents ask at once.
   - **`YOLO`** (`yolo`): Full-auto, no prompts.
 - Configurable `allowed_tools` and `sandbox` in `config.toml`.
@@ -187,6 +213,7 @@ kern setup
 | `/btw [agent\|cli\|all] <message>`                                                          | Send a message to running work without stopping it             |
 | `/stop [agent\|cli]`                                                                        | Stop the whole run, or only the named worker or agent          |
 | `/clear-queue`                                                                             | Drop messages queued while busy                                |
+| `/voice`                                                                                    | Toggle hands free mode: speak, then `/voice` again to add the text to the composer |
 | `/multi`, `/council`, `/pipeline`, `/single [cli[:model]]`                           | Switch execution mode                                          |
 | `/tier <cheap\|mid\|expensive\|off>`, `/cheap`, `/mid`, `/expensive`                    | Restrict automatic model selection to a tier                   |
 | `/mode [ask\|code\|yolo]`                                                                    | Open mode picker or set permission mode                        |

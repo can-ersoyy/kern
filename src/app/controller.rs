@@ -12,9 +12,11 @@ use tokio::sync::mpsc;
 
 use crate::agents::AgentState;
 use crate::app::agents::{self, AgentMsg, Services};
+use crate::app::plan_options::extract_plan_question;
 use crate::app::state::{
     is_expensive_model, AppState, ChatEntry, ChatEntryKind, ConfigEditorState, ConsentKind,
-    FocusPane, ModePickerState, PendingPermission, PendingPlan, SetupWizardState,
+    FocusPane, ModePickerState, PendingPermission, PendingPlan, PendingQuestion, QuestionSource,
+    SetupWizardState,
 };
 use crate::app::steer;
 use crate::config::{Config, EffortLevel, ModelTarget, PermissionMode, RoutingMode};
@@ -22,8 +24,8 @@ use crate::git::{capture_git_snapshot, list_workspace_files, GitSnapshot};
 use crate::orchestrator::executor::{ExecEvent, Executor};
 use crate::orchestrator::router::{RouteDecision, Router};
 use crate::providers::{
-    discover_models, PermissionDecision, ProviderRegistry, StreamEvent, ToolPermissionRequest,
-    TurnOutcome,
+    discover_models, InteractionRequest, PermissionDecision, ProviderRegistry, QuestionRequest,
+    StreamEvent, ToolPermissionRequest, TurnOutcome,
 };
 use crate::quota::{ProviderQuotaStatus, QuotaManager};
 use crate::setup::inspect_providers;
@@ -47,10 +49,11 @@ pub(crate) enum BgMsg {
         id: String,
         msg: AgentMsg,
     },
-    PermissionRequest {
+    /// A tool approval or a question from a running turn, for the main chat or an agent.
+    Interaction {
         owner: Option<String>,
         run_id: u64,
-        request: ToolPermissionRequest,
+        request: InteractionRequest,
     },
     Compacted {
         run_id: u64,
@@ -59,6 +62,20 @@ pub(crate) enum BgMsg {
         via: String,
     },
     Status(String),
+    /// Live partial transcript while hands-free mode is listening.
+    VoiceLiveTranscript {
+        session_id: u64,
+        text: String,
+    },
+    /// Hands-free mode finished a clip: the transcript, or why it failed.
+    VoiceTranscript {
+        session_id: u64,
+        result: Result<String, String>,
+    },
+    /// Progress line from the hands-free setup installer/downloader.
+    VoiceSetupProgress(String),
+    /// Hands-free setup finished installing whisper-cli and/or a model.
+    VoiceSetupDone(Result<crate::app::voice_setup::VoiceInstallOutcome, String>),
     /// The answer to `/help <question>`, or why there is none.
     HelpAnswered {
         run_id: u64,
@@ -273,6 +290,47 @@ pub(crate) fn handle_bg_msg(
         BgMsg::Status(msg) => {
             app.status_message = msg;
         }
+        BgMsg::VoiceLiveTranscript { session_id, text } => {
+            super::voice::apply_live_transcript(app, session_id, &text);
+        }
+        BgMsg::VoiceTranscript { session_id, result } => {
+            super::voice::apply_final_transcript(app, session_id, result);
+        }
+        BgMsg::VoiceSetupProgress(line) => {
+            app.voice_setup.push_progress(line);
+        }
+        BgMsg::VoiceSetupDone(result) => {
+            app.voice_setup.installing = false;
+            match result {
+                Ok(outcome) => {
+                    let mut persist_keys = Vec::new();
+                    if let Some(bin) = outcome.whisper_bin {
+                        app.config.voice.whisper_bin = bin.to_string_lossy().to_string();
+                        persist_keys.push("voice.whisper_bin");
+                    }
+                    if let Some(model) = outcome.model {
+                        app.config.voice.model = Some(model);
+                        persist_keys.push("voice.model");
+                    }
+                    if !persist_keys.is_empty() {
+                        let _ = app.config.persist(&persist_keys);
+                    }
+                    app.voice_setup.refresh(&app.config.voice);
+                    app.voice_setup.error = None;
+                    if app.voice_setup.diagnostics.is_ready() {
+                        app.status_message =
+                            "Hands free ready! Press [s] to start or [Esc] to close".to_string();
+                    } else {
+                        app.status_message =
+                            "Model saved; install a recorder then press [r]".to_string();
+                    }
+                }
+                Err(err) => {
+                    app.voice_setup.refresh(&app.config.voice);
+                    app.voice_setup.error = Some(err);
+                }
+            }
+        }
         BgMsg::Compacted {
             run_id,
             summary,
@@ -335,33 +393,18 @@ pub(crate) fn handle_bg_msg(
             }
             run_next_queued(app, storage, registry, quota, bg_tx);
         }
-        BgMsg::PermissionRequest {
+        BgMsg::Interaction {
             owner,
             run_id,
             request,
-        } => {
-            let stale = match owner.as_deref() {
-                None => run_id != app.current_run_id,
-                Some(id) => !app
-                    .agent(id)
-                    .is_some_and(|a| a.state == AgentState::Running),
-            };
-            if stale {
-                let _ = request.reply.send(PermissionDecision::Deny);
-                return;
+        } => match request {
+            InteractionRequest::Permission(request) => {
+                queue_permission(app, owner, run_id, request);
             }
-            let tool_key = format!("{}:{}", request.provider, request.tool_name);
-            if app.allowed_session_tools.contains(&tool_key) {
-                let _ = request.reply.send(PermissionDecision::AllowSession);
-                return;
+            InteractionRequest::Question(request) => {
+                queue_question(app, owner, run_id, request);
             }
-            app.status_message = format!(
-                "Permission requested for {} ({}): y allow, a session, n deny",
-                request.tool_name, request.provider
-            );
-            app.permissions
-                .push_back(PendingPermission { owner, request });
-        }
+        },
         BgMsg::PlanReady {
             run_id,
             user_prompt,
@@ -500,6 +543,7 @@ pub(crate) fn handle_bg_msg(
                     app.busy = false;
                     app.busy_started_at = None;
                     app.active_abort = None;
+                    let choice = plan_choice(app, run_id, &provider, &model, &final_text);
                     if provider != "multi"
                         && provider != "council"
                         && provider != "pipeline"
@@ -519,6 +563,12 @@ pub(crate) fn handle_bg_msg(
                         text: final_text,
                     });
                     app.status_message = format!("Done in {duration_ms}ms");
+                    if let Some(choice) = choice {
+                        app.status_message =
+                            "Pick an option: ↑/↓ or number, Enter sends it, Esc types instead"
+                                .to_string();
+                        app.questions.push_back(choice);
+                    }
                     spawn_refresh(quota.clone(), app.workspace.clone(), bg_tx.clone());
                     run_next_queued(app, storage, registry, quota, bg_tx);
                 }
@@ -562,6 +612,186 @@ pub(crate) fn cycle_permission_mode(app: &mut AppState, storage: &Storage) {
     let _ = storage.update_session_mode(&app.active_session_id, app.permission_mode);
     let _ = app.config.persist(&["default_mode"]);
     app.status_message = format!("Permission mode: {}", app.permission_mode.label());
+}
+
+fn queue_permission(
+    app: &mut AppState,
+    owner: Option<String>,
+    run_id: u64,
+    request: ToolPermissionRequest,
+) {
+    let stale = match owner.as_deref() {
+        None => run_id != app.current_run_id,
+        Some(id) => !app
+            .agent(id)
+            .is_some_and(|a| a.state == AgentState::Running),
+    };
+    if stale {
+        let _ = request.reply.send(PermissionDecision::Deny);
+        return;
+    }
+    let tool_key = format!("{}:{}", request.provider, request.tool_name);
+    if app.allowed_session_tools.contains(&tool_key) {
+        let _ = request.reply.send(PermissionDecision::AllowSession);
+        return;
+    }
+    app.status_message = format!(
+        "Permission requested for {} ({}): y allow, a session, n deny",
+        request.tool_name, request.provider
+    );
+    app.permissions
+        .push_back(PendingPermission { owner, request });
+}
+
+fn queue_question(
+    app: &mut AppState,
+    owner: Option<String>,
+    run_id: u64,
+    request: QuestionRequest,
+) {
+    let stale = match owner.as_deref() {
+        None => run_id != app.current_run_id,
+        Some(id) => !app
+            .agent(id)
+            .is_some_and(|a| a.state == AgentState::Running),
+    };
+    if stale {
+        let _ = request.reply.send(None);
+        return;
+    }
+    if owner.is_none() {
+        app.mid_turn_asked_run = Some(run_id);
+    }
+    app.status_message = format!(
+        "{} asks you to choose: ↑/↓ or number, Enter answers, Esc skips",
+        request.provider
+    );
+    let source = QuestionSource::MidTurn {
+        owner,
+        reply: request.reply,
+    };
+    app.questions.push_back(PendingQuestion::new(
+        source,
+        request.provider,
+        request.questions,
+    ));
+}
+
+/// The picker for a finished plan-mode reply that offers a choice. Nothing is offered when the
+/// turn already asked its question mid-turn, when more prompts are queued, or outside plan mode.
+fn plan_choice(
+    app: &AppState,
+    run_id: u64,
+    provider: &str,
+    model: &str,
+    text: &str,
+) -> Option<PendingQuestion> {
+    if app.permission_mode != PermissionMode::Ask
+        || app.mid_turn_asked_run == Some(run_id)
+        || !app.queued_prompts.is_empty()
+        || !matches!(provider, "agy" | "claude" | "opencode")
+        || model.is_empty()
+    {
+        return None;
+    }
+    let question = extract_plan_question(text)?;
+    // Keep the effort the model was routed at, so the follow-up runs the same way.
+    let effort = app
+        .discovered_models
+        .iter()
+        .find(|m| m.provider == provider && m.model == model)
+        .map(|m| m.effort)
+        .or(app.forced_effort)
+        .unwrap_or(EffortLevel::Medium);
+    let target = ModelTarget::new(provider, model, effort);
+    Some(PendingQuestion::new(
+        QuestionSource::PostTurn { target },
+        provider.to_string(),
+        vec![question],
+    ))
+}
+
+/// Records the picks for the question on screen. The next question takes its place; after the
+/// last one, the answers go back to the waiting turn or become the next prompt.
+pub(crate) fn answer_question(app: &mut AppState, bg_tx: &mpsc::UnboundedSender<BgMsg>) {
+    let Some(pending) = app.questions.front_mut() else {
+        return;
+    };
+    let picked = pending.picked_labels();
+    if picked.is_empty() {
+        return;
+    }
+    pending.answers.push(picked);
+    pending.step += 1;
+    if pending.step < pending.questions.len() {
+        pending.reset_step();
+        return;
+    }
+    let Some(done) = app.questions.pop_front() else {
+        return;
+    };
+    match done.source {
+        QuestionSource::MidTurn { reply, .. } => {
+            let _ = reply.send(Some(done.answers));
+            app.status_message = "Answer sent to the agent".to_string();
+        }
+        QuestionSource::PostTurn { target } => {
+            let prompt = done
+                .answers
+                .first()
+                .map(|picked| picked.join(", "))
+                .unwrap_or_default();
+            let decision = RouteDecision::Single {
+                effort: target.effort,
+                target,
+                reason: "Option picked from the agent's reply".to_string(),
+                routed_by: "plan picker".to_string(),
+            };
+            submit_pinned(app, prompt, decision, bg_tx);
+        }
+    }
+}
+
+/// Esc on the picker: a waiting turn gets no answer, and a finished reply's choice is dropped
+/// so the user can type their own reply.
+pub(crate) fn dismiss_question(app: &mut AppState) {
+    let Some(done) = app.questions.pop_front() else {
+        return;
+    };
+    match done.source {
+        QuestionSource::MidTurn { reply, .. } => {
+            let _ = reply.send(None);
+            app.status_message = "Skipped; the agent carries on without an answer".to_string();
+        }
+        QuestionSource::PostTurn { .. } => {
+            app.status_message = "Type your own reply".to_string();
+        }
+    }
+}
+
+/// Sends a picked option as the next turn, on the model that offered it. The consent check and
+/// dispatch run as they do for any prompt.
+fn submit_pinned(
+    app: &mut AppState,
+    prompt: String,
+    decision: RouteDecision,
+    bg_tx: &mpsc::UnboundedSender<BgMsg>,
+) {
+    app.entries.push(ChatEntry {
+        kind: ChatEntryKind::User,
+        text: prompt.clone(),
+    });
+    app.current_run_id = app.current_run_id.wrapping_add(1);
+    let run_id = app.current_run_id;
+    app.busy = true;
+    app.busy_started_at = Some(Instant::now());
+    app.clear_workers();
+    app.status_message = "Sending your choice...".to_string();
+    let _ = bg_tx.send(BgMsg::PlanReady {
+        run_id,
+        user_prompt: prompt,
+        decision,
+    });
 }
 
 pub(crate) fn resolve_permission(app: &mut AppState, decision: PermissionDecision) {
@@ -698,6 +928,7 @@ pub(crate) fn send_prompt(
         return;
     }
     app.input.clear();
+    app.voice_live = None;
     app.push_prompt_history(&raw);
     app.auto_scroll_chat = true;
 
@@ -726,6 +957,23 @@ pub(crate) fn send_prompt(
         "/btw" => {
             let (targets, text) = steer::split_target(app, args);
             steer::btw(app, targets, text, storage);
+        }
+        "/voice" => {
+            if args.trim().eq_ignore_ascii_case("setup") {
+                app.voice_setup.open_with(&app.config.voice);
+            } else {
+                match app.voice {
+                    super::voice::VoiceState::Off => {
+                        super::voice::start(app, super::voice::VoiceMode::Toggle, bg_tx)
+                    }
+                    super::voice::VoiceState::Listening { .. } => {
+                        super::voice::finish(app, bg_tx)
+                    }
+                    super::voice::VoiceState::Transcribing { .. } => {
+                        app.status_message = "Hands free is still transcribing".to_string()
+                    }
+                }
+            }
         }
         "/clear-queue" => {
             app.queued_prompts.clear();
@@ -1391,6 +1639,8 @@ pub(crate) fn submit_prompt(
     quota: &Arc<QuotaManager>,
     bg_tx: &mpsc::UnboundedSender<BgMsg>,
 ) {
+    app.questions
+        .retain(|q| matches!(q.source, QuestionSource::MidTurn { .. }));
     // Router context must be the *previous* conversation, so capture it before the
     // current user entry is pushed into the visible transcript.
     let recent_ctx = app
@@ -1605,7 +1855,7 @@ pub(crate) fn dispatch_execution(
         let perm_fwd_tx = tx.clone();
         let perm_fwd = tokio::spawn(async move {
             while let Some(request) = prx.recv().await {
-                let _ = perm_fwd_tx.send(BgMsg::PermissionRequest {
+                let _ = perm_fwd_tx.send(BgMsg::Interaction {
                     owner: None,
                     run_id,
                     request,
@@ -1967,6 +2217,7 @@ pub(crate) fn start_task(
         return;
     }
     app.input.clear();
+    app.voice_live = None;
     app.autocomplete = None;
     app.push_prompt_history(&task);
     let sv = Services {
@@ -2087,6 +2338,242 @@ mod tests {
         let turns = storage.list_turns(&app.active_session_id).unwrap();
         assert_eq!(turns.len(), 2);
         assert_eq!(turns[0].content, "/help how do I merge an agent?");
+    }
+
+    fn picker_app(storage: &Storage, dir: &std::path::Path) -> AppState {
+        let config = Config {
+            tier: None,
+            ..Default::default()
+        };
+        load_state(dir, &config, false, None, storage).unwrap()
+    }
+
+    fn finished(text: &str, provider: &str, model: &str) -> BgMsg {
+        BgMsg::Exec {
+            run_id: 0,
+            event: ExecEvent::Finished {
+                final_text: text.to_string(),
+                provider: provider.to_string(),
+                model: model.to_string(),
+                usage: UsageStats::default(),
+                duration_ms: 1,
+            },
+        }
+    }
+
+    /// Waits for the next message that starts a turn, skipping the refreshes that run alongside.
+    async fn next_plan_ready(rx: &mut mpsc::UnboundedReceiver<BgMsg>) -> (String, RouteDecision) {
+        loop {
+            match rx.recv().await.unwrap() {
+                BgMsg::PlanReady {
+                    user_prompt,
+                    decision,
+                    ..
+                } => return (user_prompt, decision),
+                _ => continue,
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_plan_reply_with_a_choice_opens_the_picker_and_the_pick_runs_on_the_same_model() {
+        let storage = Storage::open_in_memory().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = picker_app(&storage, dir.path());
+        app.permission_mode = PermissionMode::Ask;
+        let registry = Arc::new(ProviderRegistry::from_adapters(Vec::new()));
+        let config = app.config.clone();
+        let quota = Arc::new(QuotaManager::new(config, storage.clone(), registry.clone()));
+        let (tx, mut rx) = mpsc::unbounded_channel();
+
+        let reply = "Which approach should we take?\n1. Use a cache\n2. Recompute each time";
+        handle_bg_msg(
+            &mut app,
+            finished(reply, "agy", "gemini-test"),
+            &storage,
+            &registry,
+            &quota,
+            &tx,
+        );
+
+        assert_eq!(app.questions.len(), 1, "the picker should open");
+        let picker = app.questions.front().unwrap();
+        assert_eq!(picker.provider, "agy");
+        assert_eq!(
+            picker.current().unwrap().options[1].label,
+            "Recompute each time"
+        );
+
+        answer_question(&mut app, &tx);
+        assert!(app.questions.is_empty());
+        let (prompt, decision) = next_plan_ready(&mut rx).await;
+        assert_eq!(prompt, "Use a cache");
+        match decision {
+            RouteDecision::Single { target, .. } => {
+                assert_eq!(target.provider, "agy");
+                assert_eq!(target.model, "gemini-test");
+            }
+            _ => panic!("the pick should be pinned to the model that offered it"),
+        }
+        assert_eq!(app.entries.last().unwrap().text, "Use a cache");
+    }
+
+    #[tokio::test]
+    async fn no_picker_outside_plan_mode_or_when_prompts_are_queued() {
+        let storage = Storage::open_in_memory().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = picker_app(&storage, dir.path());
+        let registry = Arc::new(ProviderRegistry::from_adapters(Vec::new()));
+        let quota = Arc::new(QuotaManager::new(
+            app.config.clone(),
+            storage.clone(),
+            registry.clone(),
+        ));
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let reply = "Which one?\n1. first\n2. second";
+
+        app.permission_mode = PermissionMode::Code;
+        handle_bg_msg(
+            &mut app,
+            finished(reply, "agy", "m"),
+            &storage,
+            &registry,
+            &quota,
+            &tx,
+        );
+        assert!(app.questions.is_empty());
+
+        app.permission_mode = PermissionMode::Ask;
+        app.queued_prompts.push_back("next thing".to_string());
+        handle_bg_msg(
+            &mut app,
+            finished(reply, "agy", "m"),
+            &storage,
+            &registry,
+            &quota,
+            &tx,
+        );
+        assert!(app.questions.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_mid_turn_question_collects_every_answer_for_the_turn() {
+        use crate::providers::{AgentOption, AgentQuestion, InteractionRequest, QuestionRequest};
+        let storage = Storage::open_in_memory().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = picker_app(&storage, dir.path());
+        let registry = Arc::new(ProviderRegistry::from_adapters(Vec::new()));
+        let quota = Arc::new(QuotaManager::new(
+            app.config.clone(),
+            storage.clone(),
+            registry.clone(),
+        ));
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let opt = |l: &str| AgentOption {
+            label: l.to_string(),
+            description: String::new(),
+        };
+        let (reply, answer) = tokio::sync::oneshot::channel();
+        let asked = BgMsg::Interaction {
+            owner: None,
+            run_id: app.current_run_id,
+            request: InteractionRequest::Question(QuestionRequest {
+                provider: "claude".to_string(),
+                questions: vec![
+                    AgentQuestion {
+                        header: String::new(),
+                        question: "Storage?".to_string(),
+                        options: vec![opt("SQLite"), opt("Postgres")],
+                        multi_select: false,
+                    },
+                    AgentQuestion {
+                        header: String::new(),
+                        question: "Checks?".to_string(),
+                        options: vec![opt("fmt"), opt("clippy"), opt("test")],
+                        multi_select: true,
+                    },
+                ],
+                reply,
+            }),
+        };
+        handle_bg_msg(&mut app, asked, &storage, &registry, &quota, &tx);
+        assert_eq!(app.questions.len(), 1);
+
+        // First question: move to Postgres and answer.
+        app.questions.front_mut().unwrap().move_cursor(1);
+        answer_question(&mut app, &tx);
+        // Second question is multi-select: tick fmt and test, then answer.
+        assert_eq!(app.questions.front().unwrap().step, 1);
+        app.questions.front_mut().unwrap().toggle(0);
+        app.questions.front_mut().unwrap().toggle(2);
+        answer_question(&mut app, &tx);
+
+        assert!(app.questions.is_empty());
+        assert_eq!(
+            answer.await.unwrap(),
+            Some(vec![
+                vec!["Postgres".to_string()],
+                vec!["fmt".to_string(), "test".to_string()],
+            ])
+        );
+    }
+
+    #[tokio::test]
+    async fn skipping_or_stopping_a_mid_turn_question_gives_the_turn_no_answer() {
+        use crate::providers::{AgentOption, AgentQuestion, InteractionRequest, QuestionRequest};
+        let storage = Storage::open_in_memory().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = picker_app(&storage, dir.path());
+        let registry = Arc::new(ProviderRegistry::from_adapters(Vec::new()));
+        let quota = Arc::new(QuotaManager::new(
+            app.config.clone(),
+            storage.clone(),
+            registry.clone(),
+        ));
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let ask = |app: &mut AppState, storage: &Storage| {
+            let (reply, answer) = tokio::sync::oneshot::channel();
+            handle_bg_msg(
+                app,
+                BgMsg::Interaction {
+                    owner: None,
+                    run_id: app.current_run_id,
+                    request: InteractionRequest::Question(QuestionRequest {
+                        provider: "claude".to_string(),
+                        questions: vec![AgentQuestion {
+                            header: String::new(),
+                            question: "Q?".to_string(),
+                            options: vec![
+                                AgentOption {
+                                    label: "x".into(),
+                                    description: String::new(),
+                                },
+                                AgentOption {
+                                    label: "y".into(),
+                                    description: String::new(),
+                                },
+                            ],
+                            multi_select: false,
+                        }],
+                        reply,
+                    }),
+                },
+                storage,
+                &registry,
+                &quota,
+                &tx,
+            );
+            answer
+        };
+
+        let skipped = ask(&mut app, &storage);
+        dismiss_question(&mut app);
+        assert_eq!(skipped.await.unwrap(), None);
+
+        let stopped = ask(&mut app, &storage);
+        app.deny_permissions(None);
+        assert!(app.questions.is_empty());
+        assert_eq!(stopped.await.unwrap(), None);
     }
 
     #[test]

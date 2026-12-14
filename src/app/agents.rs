@@ -256,7 +256,7 @@ fn run_turn(app: &mut AppState, id: &str, prompt: String, sv: &Services) {
         let perm_id = send_id.clone();
         let perms = tokio::spawn(async move {
             while let Some(request) = prx.recv().await {
-                let _ = perm_tx.send(BgMsg::PermissionRequest {
+                let _ = perm_tx.send(BgMsg::Interaction {
                     owner: Some(perm_id.clone()),
                     run_id: 0,
                     request,

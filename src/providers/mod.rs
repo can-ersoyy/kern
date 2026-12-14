@@ -31,7 +31,40 @@ pub struct ToolPermissionRequest {
     pub reply: oneshot::Sender<PermissionDecision>,
 }
 
-pub type PermissionTx = mpsc::UnboundedSender<ToolPermissionRequest>;
+/// One choice an agent offered. `label` is both what the user sees and what gets sent back.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AgentOption {
+    pub label: String,
+    pub description: String,
+}
+
+/// A question with choices: from Claude's `AskUserQuestion`, or read out of a plan's text.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AgentQuestion {
+    pub header: String,
+    pub question: String,
+    pub options: Vec<AgentOption>,
+    pub multi_select: bool,
+}
+
+/// Questions a running turn asks the user. The turn waits on `reply`: one entry per question,
+/// holding the chosen labels, or `None` when the user declined to answer.
+#[derive(Debug)]
+pub struct QuestionRequest {
+    pub provider: String,
+    pub questions: Vec<AgentQuestion>,
+    pub reply: oneshot::Sender<Option<Vec<Vec<String>>>>,
+}
+
+/// What a turn sends the app while it runs: a tool approval, or questions to answer.
+#[derive(Debug)]
+pub enum InteractionRequest {
+    Permission(ToolPermissionRequest),
+    Question(QuestionRequest),
+}
+
+/// Carries both tool approvals and agent questions; the app answers each one.
+pub type PermissionTx = mpsc::UnboundedSender<InteractionRequest>;
 
 #[derive(Debug, Clone)]
 pub struct ProviderRequest {

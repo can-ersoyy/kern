@@ -9,7 +9,8 @@ use ratatui::Frame;
 
 use crate::agents::{AgentEntry, AgentState, AgentTask};
 use crate::app::state::{
-    AppState, AutocompleteKind, ChatEntryKind, ChatSelection, DividerDrag, FocusPane, SidebarRow, TopChip,
+    option_window, AppState, AutocompleteKind, ChatEntryKind, ChatSelection, DividerDrag,
+    FocusPane, QuestionSource, SidebarRow, TopChip,
 };
 use crate::config::{PermissionMode, RoutingMode};
 use crate::git::{DiffLineKind, FileStatus};
@@ -88,8 +89,12 @@ pub fn render(frame: &mut Frame, app: &mut AppState) {
 
     render_footer(frame, root[2], app);
 
-    if !app.permissions.is_empty() {
+    if !app.questions.is_empty() {
+        render_question_modal(frame, frame.area(), app);
+    } else if !app.permissions.is_empty() {
         render_permission_modal(frame, frame.area(), app);
+    } else if app.voice_setup.open {
+        render_voice_setup_modal(frame, frame.area(), app);
     } else if app.setup_wizard.open {
         render_setup_wizard_modal(frame, frame.area(), app);
     } else if app.config_editor.open {
@@ -858,6 +863,41 @@ fn render_agent_header(frame: &mut Frame, area: Rect, app: &mut AppState) {
     frame.render_widget(Paragraph::new(vec![title, Line::from(spans), rule]), area);
 }
 
+/// The hands-free indicator on the composer's top border: a pulsing dot, the mode, and an
+/// animated `...` while listening or transcribing.
+fn voice_title(app: &AppState) -> Option<Line<'static>> {
+    let dots = crate::app::voice::dots(app.spinner_frame);
+    let pulse = if (app.spinner_frame / 6).is_multiple_of(2) {
+        ACCENT
+    } else {
+        DIM
+    };
+    match app.voice {
+        crate::app::voice::VoiceState::Off => None,
+        crate::app::voice::VoiceState::Listening { mode, .. } => {
+            let (label, hint) = match mode {
+                crate::app::voice::VoiceMode::Hold => (
+                    format!("voice (push-to-talk){dots} "),
+                    "release Ctrl+Space",
+                ),
+                crate::app::voice::VoiceMode::Toggle => {
+                    (format!("voice mode{dots} "), "/voice or Esc to stop")
+                }
+            };
+            Some(Line::from(vec![
+                Span::styled(" ● ", fg(pulse)),
+                Span::styled(label, fg(ACCENT)),
+                Span::styled(format!("{hint} "), fg(FAINT)),
+            ]))
+        }
+        // Same pulsing dot as listening, so the wait after release is visibly "working".
+        crate::app::voice::VoiceState::Transcribing { .. } => Some(Line::from(vec![
+            Span::styled(" ● ", fg(pulse)),
+            Span::styled(format!("transcribing{dots} "), fg(ACCENT)),
+        ])),
+    }
+}
+
 fn render_center_pane(frame: &mut Frame, area: Rect, app: &mut AppState) {
     let focused = app.focus == FocusPane::Center;
     let box_area = Rect::new(
@@ -1003,7 +1043,7 @@ fn render_center_pane(frame: &mut Frame, area: Rect, app: &mut AppState) {
         } else if app.target_worker().is_some() {
             "Tell this worker something while it works…"
         } else {
-            "Ask anything · / commands · @ files"
+            "Ask anything · / commands · @ files · Ctrl+Space voice"
         };
         vec![Line::from(Span::styled(hint, fg(FAINT)))]
     } else {
@@ -1014,9 +1054,12 @@ fn render_center_pane(frame: &mut Frame, area: Rect, app: &mut AppState) {
     };
     let (cursor_row, cursor_col) = app.input.cursor_position(inner_width);
     let input_scroll = (cursor_row + 1).saturating_sub(visible_input_lines as usize);
-    let composer = card(if focused { ACCENT } else { BORDER })
+    let mut composer = card(if focused { ACCENT } else { BORDER })
         .padding(Padding::horizontal(1))
         .title_bottom(Line::from(Span::styled(target, fg(FAINT))).right_aligned());
+    if let Some(title) = voice_title(app) {
+        composer = composer.title_top(title);
+    }
     frame.render_widget(
         Paragraph::new(text_lines)
             .scroll((input_scroll as u16, 0))
@@ -1025,7 +1068,9 @@ fn render_center_pane(frame: &mut Frame, area: Rect, app: &mut AppState) {
     );
 
     let modal_open = !app.permissions.is_empty()
+        || !app.questions.is_empty()
         || app.setup_wizard.open
+        || app.voice_setup.open
         || app.config_editor.open
         || app.mode_picker.open
         || app.pending_plan.is_some()
@@ -1855,6 +1900,162 @@ fn render_mode_picker_modal(frame: &mut Frame, area: Rect, app: &mut AppState) {
     frame.render_widget(Paragraph::new(hint), sections[5]);
 }
 
+fn render_voice_setup_modal(frame: &mut Frame, area: Rect, app: &AppState) {
+    let popup = centered_rect_clamped(78, 78, 60, 20, area);
+    frame.render_widget(Clear, popup);
+    frame.render_widget(
+        Block::default().style(Style::default().bg(PANEL).fg(TEXT)),
+        popup,
+    );
+
+    let diag = &app.voice_setup.diagnostics;
+    let title = format!(" Hands-Free Voice Setup ({}) ", diag.os_label);
+    let outer = Block::default()
+        .title(title)
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(ACCENT));
+    let inner = outer.inner(popup);
+    frame.render_widget(outer, popup);
+
+    let sections = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Min(10), Constraint::Length(2)])
+        .split(inner);
+
+    let mut lines: Vec<Line> = vec![
+        Line::from(Span::styled(
+            "  Local speech-to-text (audio never leaves your machine):",
+            Style::default().fg(TEXT).add_modifier(Modifier::BOLD),
+        )),
+        Line::from(""),
+    ];
+
+    // 1. Recorder
+    if let Some(ref rec) = diag.recorder {
+        lines.push(Line::from(vec![
+            Span::styled("  [✓] ", fg(GREEN)),
+            Span::raw(format!("Audio recorder: {rec}")),
+        ]));
+    } else {
+        lines.push(Line::from(vec![
+            Span::styled("  [✗] ", fg(RED)),
+            Span::raw("Audio recorder missing"),
+        ]));
+        lines.push(Line::from(Span::styled(
+            format!("      Install: {}", diag.recorder_install_hint()),
+            fg(AMBER),
+        )));
+    }
+
+    // 2. whisper-cli
+    if let Some(ref bin) = diag.whisper_bin {
+        lines.push(Line::from(vec![
+            Span::styled("  [✓] ", fg(GREEN)),
+            Span::raw(format!("whisper.cpp: {}", bin.display())),
+        ]));
+    } else {
+        let auto_tag = if diag.can_auto_install_whisper() {
+            " (auto-installable)"
+        } else {
+            ""
+        };
+        lines.push(Line::from(vec![
+            Span::styled("  [✗] ", fg(RED)),
+            Span::raw(format!("whisper-cli missing{auto_tag}")),
+        ]));
+        if !diag.can_auto_install_whisper() {
+            lines.push(Line::from(Span::styled(
+                format!("      Install: {}", diag.whisper_install_hint()),
+                fg(AMBER),
+            )));
+        }
+    }
+
+    // 3. Model
+    if let Some(ref model) = diag.model {
+        lines.push(Line::from(vec![
+            Span::styled("  [✓] ", fg(GREEN)),
+            Span::raw(format!("Whisper model: {}", model.display())),
+        ]));
+    } else {
+        lines.push(Line::from(vec![
+            Span::styled("  [✗] ", fg(RED)),
+            Span::raw("Whisper model missing — pick one to download (↑/↓ or 1-4):"),
+        ]));
+        for (idx, preset) in crate::app::voice_setup::MODEL_PRESETS.iter().enumerate() {
+            let active = idx == app.voice_setup.selected_model_idx;
+            let marker = if active { "▸" } else { " " };
+            let style = if active {
+                Style::default().fg(ACCENT).add_modifier(Modifier::BOLD)
+            } else {
+                fg(TEXT)
+            };
+            lines.push(Line::from(vec![
+                Span::styled(format!("    {marker} [{}] {:<8} ({}) ", idx + 1, preset.name, preset.size_label), style),
+                Span::styled(preset.description, fg(FAINT)),
+            ]));
+        }
+    }
+
+    if app.voice_setup.installing || !app.voice_setup.progress_lines.is_empty() {
+        lines.push(Line::from(""));
+        let spinner = crate::app::voice::dots(app.spinner_frame);
+        let hdr = if app.voice_setup.installing {
+            format!("  Installing{spinner}")
+        } else {
+            "  Setup log:".to_string()
+        };
+        lines.push(Line::from(Span::styled(hdr, fg(ACCENT))));
+        for p in &app.voice_setup.progress_lines {
+            lines.push(Line::from(Span::styled(format!("    {p}"), fg(FAINT))));
+        }
+    }
+
+    if let Some(ref err) = app.voice_setup.error {
+        lines.push(Line::from(""));
+        lines.push(Line::from(Span::styled(format!("  Error: {err}"), fg(RED))));
+    }
+
+    frame.render_widget(
+        Paragraph::new(lines).wrap(Wrap { trim: false }),
+        sections[0],
+    );
+
+    let hint = if app.voice_setup.installing {
+        Line::from(vec![
+            Span::styled("  Installing… ", fg(ACCENT)),
+            Span::styled("[Esc] ", fg(FAINT)),
+            Span::raw("Close (continues in background)"),
+        ])
+    } else if diag.is_ready() {
+        Line::from(vec![
+            Span::styled(
+                "  [Enter / s] ",
+                Style::default().fg(GREEN).add_modifier(Modifier::BOLD),
+            ),
+            Span::raw("Start listening   "),
+            Span::styled("[r] ", fg(ACCENT)),
+            Span::raw("Re-scan   "),
+            Span::styled("[Esc] ", fg(FAINT)),
+            Span::raw("Close"),
+        ])
+    } else {
+        Line::from(vec![
+            Span::styled(
+                "  [Enter / i] ",
+                Style::default().fg(GREEN).add_modifier(Modifier::BOLD),
+            ),
+            Span::raw("Install & download   "),
+            Span::styled("[r] ", fg(ACCENT)),
+            Span::raw("Re-scan   "),
+            Span::styled("[Esc] ", fg(FAINT)),
+            Span::raw("Close"),
+        ])
+    };
+    frame.render_widget(Paragraph::new(hint), sections[1]);
+}
+
 fn render_setup_wizard_modal(frame: &mut Frame, area: Rect, app: &AppState) {
     let popup = centered_rect_clamped(76, 76, 56, 18, area);
     frame.render_widget(Clear, popup);
@@ -2064,6 +2265,166 @@ fn render_setup_wizard_modal(frame: &mut Frame, area: Rect, app: &AppState) {
             frame.render_widget(Paragraph::new(hint), sections[1]);
         }
     }
+}
+
+/// The picker for a question: a numbered, scrollable list of the options, with the question
+/// above it. Chosen options answer at once, unless the question allows several.
+fn render_question_modal(frame: &mut Frame, area: Rect, app: &mut AppState) {
+    let Some(pending) = app.questions.front() else {
+        return;
+    };
+    let Some(question) = pending.current() else {
+        return;
+    };
+    let from = match &pending.source {
+        QuestionSource::MidTurn { owner, .. } => {
+            owner.as_deref().and_then(|id| app.agent(id)).map_or_else(
+                || "main chat".to_string(),
+                |a| format!("agent: {}", a.title),
+            )
+        }
+        QuestionSource::PostTurn { .. } => "your reply".to_string(),
+    };
+    let title = match &pending.source {
+        QuestionSource::MidTurn { .. } => format!(" {} asks ({from}) ", pending.provider),
+        QuestionSource::PostTurn { .. } => format!(" {} offered a choice ", pending.provider),
+    };
+    let mut title = title;
+    if pending.questions.len() > 1 {
+        title.push_str(&format!(
+            "· question {}/{} ",
+            pending.step + 1,
+            pending.questions.len()
+        ));
+    }
+    let waiting = app.questions.len() - 1;
+    if waiting > 0 {
+        title.push_str(&format!("· {waiting} more waiting "));
+    }
+
+    let mut header_spans = Vec::new();
+    if !question.header.is_empty() {
+        header_spans.push(Span::styled(
+            format!("{}: ", question.header),
+            Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
+        ));
+    }
+    header_spans.push(Span::styled(
+        question.question.clone(),
+        Style::default().add_modifier(Modifier::BOLD),
+    ));
+    let header_line = Line::from(header_spans);
+    let count = question.options.len();
+    let multi = question.multi_select;
+    let cursor = pending.cursor;
+    let ticked = pending.ticked.clone();
+    let options: Vec<(String, String)> = question
+        .options
+        .iter()
+        .map(|o| (o.label.clone(), o.description.clone()))
+        .collect();
+
+    let width = (area.width * 68 / 100).max(56).min(area.width);
+    let header_rows = Paragraph::new(vec![header_line.clone()])
+        .wrap(Wrap { trim: false })
+        .line_count(width.saturating_sub(4).max(1)) as u16;
+    let header_rows = header_rows.clamp(1, 6);
+    let option_rows = (count as u16).clamp(1, 10) + 2;
+    let height = (header_rows + option_rows + 5).min(area.height);
+    let popup = Rect::new(
+        area.x + (area.width - width) / 2,
+        area.y + (area.height - height) / 2,
+        width,
+        height,
+    );
+    frame.render_widget(Clear, popup);
+    frame.render_widget(
+        Block::default().style(Style::default().bg(PANEL).fg(TEXT)),
+        popup,
+    );
+
+    let outer = Block::default()
+        .title(title)
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(AMBER));
+    let inner = outer.inner(popup);
+    frame.render_widget(outer, popup);
+
+    let sections = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(header_rows),
+            Constraint::Min(3),
+            Constraint::Length(2),
+        ])
+        .split(inner);
+    app.regions.question_modal = popup;
+    app.regions.question_list_pane = sections[1];
+
+    frame.render_widget(
+        Paragraph::new(header_line).wrap(Wrap { trim: false }),
+        sections[0],
+    );
+
+    let visible = sections[1].height.saturating_sub(2) as usize;
+    let mut items = Vec::new();
+    for index in option_window(cursor, count, visible) {
+        let (label, description) = &options[index];
+        let selected = index == cursor;
+        let box_mark = match (multi, ticked.get(index).copied().unwrap_or(false)) {
+            (false, _) => String::new(),
+            (true, true) => "[x] ".to_string(),
+            (true, false) => "[ ] ".to_string(),
+        };
+        let style = if selected {
+            Style::default()
+                .bg(ACCENT)
+                .fg(ON_ACCENT)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(TEXT)
+        };
+        let mut spans = vec![Span::styled(
+            format!(
+                "{} {}. {box_mark}{label}",
+                if selected { "▶" } else { " " },
+                index + 1
+            ),
+            style,
+        )];
+        if !description.is_empty() {
+            spans.push(Span::styled(
+                format!("  {description}"),
+                if selected {
+                    style
+                } else {
+                    Style::default().fg(DIM)
+                },
+            ));
+        }
+        items.push(ListItem::new(Line::from(spans)));
+    }
+    frame.render_widget(
+        List::new(items).block(
+            Block::default()
+                .title(" Options ")
+                .borders(Borders::ALL)
+                .border_type(BorderType::Rounded)
+                .border_style(Style::default().fg(ACCENT)),
+        ),
+        sections[1],
+    );
+
+    let mut hint = String::from("  ↑/↓ move · 1-9 pick · Enter answer");
+    if multi {
+        hint.push_str(" · Space tick");
+    }
+    hint.push_str(" · Esc skip");
+    frame.render_widget(
+        Paragraph::new(Span::styled(hint, Style::default().fg(FAINT))),
+        sections[2],
+    );
 }
 
 fn render_permission_modal(frame: &mut Frame, area: Rect, app: &AppState) {
@@ -2391,6 +2752,76 @@ mod tests {
                 terminal.draw(|f| render(f, &mut app)).unwrap();
             }
             app.setup_wizard.open = false;
+        }
+    }
+
+    #[test]
+    fn the_question_picker_shows_the_highlighted_options_at_every_size() {
+        use crate::app::state::{PendingQuestion, QuestionSource};
+        use crate::providers::{AgentOption, AgentQuestion};
+
+        let db = Storage::open_in_memory().unwrap();
+        let cfg = Config::default();
+        let session = db
+            .create_session("Default", "/tmp/kern", PermissionMode::Code)
+            .unwrap();
+        let infos = inspect_providers(&cfg);
+        let mut app = AppState::new(
+            PathBuf::from("/tmp/kern"),
+            cfg,
+            vec![session.clone()],
+            session,
+            vec![],
+            0.0,
+            infos,
+            false,
+        );
+        let options: Vec<AgentOption> = (1..=12)
+            .map(|n| AgentOption {
+                label: format!("Option number {n}"),
+                description: "a longer description".to_string(),
+            })
+            .collect();
+        app.questions.push_back(PendingQuestion::new(
+            QuestionSource::PostTurn {
+                target: crate::config::ModelTarget::new(
+                    "agy",
+                    "m",
+                    crate::config::EffortLevel::Low,
+                ),
+            },
+            "agy".to_string(),
+            vec![AgentQuestion {
+                header: "Plan".to_string(),
+                question: "Which approach should we take for the cache?".to_string(),
+                options,
+                multi_select: false,
+            }],
+        ));
+
+        for (w, h) in [(160, 45), (100, 30), (70, 20)] {
+            let backend = TestBackend::new(w, h);
+            let mut terminal = Terminal::new(backend).unwrap();
+            for cursor in [0usize, 11] {
+                app.questions.front_mut().unwrap().cursor = cursor;
+                terminal.draw(|f| render(f, &mut app)).unwrap();
+                let text: String = terminal
+                    .backend()
+                    .buffer()
+                    .content()
+                    .iter()
+                    .map(|c| c.symbol())
+                    .collect();
+                assert!(
+                    text.contains("Which approach"),
+                    "{w}x{h}: the question shows"
+                );
+                let wanted = format!("Option number {}", cursor + 1);
+                assert!(
+                    text.contains(&wanted),
+                    "{w}x{h}: highlighted {wanted} shows"
+                );
+            }
         }
     }
 }

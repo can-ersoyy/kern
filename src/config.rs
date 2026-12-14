@@ -346,6 +346,50 @@ impl EffortTiers {
     }
 }
 
+/// Hands-free mode: local speech-to-text through whisper.cpp.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VoiceConfig {
+    /// Recorder to use (`pw-record`, `parecord` or `arecord`); unset picks the first one on PATH.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recorder: Option<String>,
+    /// whisper.cpp CLI binary (name on PATH or a path).
+    #[serde(default = "default_whisper_bin")]
+    pub whisper_bin: String,
+    /// Path to a whisper.cpp ggml model file. Required for hands-free mode.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<PathBuf>,
+    /// Spoken language code, or `auto` to detect it.
+    #[serde(default = "default_voice_language")]
+    pub language: String,
+    /// Longest clip recorded before it is transcribed automatically.
+    #[serde(default = "default_voice_max_seconds")]
+    pub max_seconds: u64,
+}
+
+fn default_whisper_bin() -> String {
+    "whisper-cli".to_string()
+}
+
+fn default_voice_language() -> String {
+    "auto".to_string()
+}
+
+fn default_voice_max_seconds() -> u64 {
+    60
+}
+
+impl Default for VoiceConfig {
+    fn default() -> Self {
+        Self {
+            recorder: None,
+            whisper_bin: default_whisper_bin(),
+            model: None,
+            language: default_voice_language(),
+            max_seconds: default_voice_max_seconds(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Config {
     #[serde(default)]
@@ -378,6 +422,9 @@ pub struct Config {
     /// Run independent edit subtasks in parallel using isolated git worktrees.
     #[serde(default = "default_true")]
     pub parallel_worktrees: bool,
+    /// Hands-free (voice-to-text) settings.
+    #[serde(default)]
+    pub voice: VoiceConfig,
 }
 
 fn default_single_target() -> ModelTarget {
@@ -452,6 +499,7 @@ impl Default for Config {
             allowed_tools: Vec::new(),
             sandbox: false,
             parallel_worktrees: true,
+            voice: VoiceConfig::default(),
         }
     }
 }

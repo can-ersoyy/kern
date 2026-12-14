@@ -3,6 +3,7 @@ use std::path::PathBuf;
 use std::time::Instant;
 
 use ratatui::layout::Rect;
+use tokio::sync::oneshot;
 use tokio::task::AbortHandle;
 
 use crate::agents::{AgentState, AgentTask};
@@ -12,7 +13,7 @@ use crate::git::{DiffFile, GitSnapshot};
 use crate::orchestrator::executor::{WorkerState, WorkerUpdate};
 use crate::orchestrator::router::RouteDecision;
 use crate::providers::control::ControlHub;
-use crate::providers::{PermissionDecision, ToolPermissionRequest};
+use crate::providers::{AgentQuestion, PermissionDecision, ToolPermissionRequest};
 use crate::quota::ProviderQuotaStatus;
 use crate::setup::ProviderSetupInfo;
 use crate::storage::{SessionRecord, TurnRecord, UsageStats};
@@ -60,6 +61,113 @@ pub struct ChatEntry {
 pub struct PendingPermission {
     pub owner: Option<String>,
     pub request: ToolPermissionRequest,
+}
+
+/// Where a question came from, and what answering it does.
+pub enum QuestionSource {
+    /// Asked by a running turn, which waits on `reply`. `owner` is as for permissions.
+    MidTurn {
+        owner: Option<String>,
+        reply: oneshot::Sender<Option<Vec<Vec<String>>>>,
+    },
+    /// A choice a finished plan-mode reply offered. Picking one sends it as the next prompt to
+    /// the same model, so the agent carries on in the session it has.
+    PostTurn { target: ModelTarget },
+}
+
+/// The options of a list of `count` that fit in `rows`, kept around `cursor`. The picker draws
+/// this window and clicks find their row in it, so both use this one function.
+pub fn option_window(cursor: usize, count: usize, rows: usize) -> std::ops::Range<usize> {
+    let rows = rows.max(1).min(count.max(1));
+    let start = cursor
+        .saturating_sub(rows / 2)
+        .min(count.saturating_sub(rows));
+    start..(start + rows).min(count)
+}
+
+/// A question the user answers in the picker. Answers collect one question at a time.
+pub struct PendingQuestion {
+    pub source: QuestionSource,
+    pub provider: String,
+    pub questions: Vec<AgentQuestion>,
+    /// Which of `questions` is on screen.
+    pub step: usize,
+    /// The highlighted option of the question on screen.
+    pub cursor: usize,
+    /// Multi-select ticks for the question on screen.
+    pub ticked: Vec<bool>,
+    /// The labels chosen for each finished question.
+    pub answers: Vec<Vec<String>>,
+}
+
+impl PendingQuestion {
+    pub fn new(source: QuestionSource, provider: String, questions: Vec<AgentQuestion>) -> Self {
+        let mut pending = Self {
+            source,
+            provider,
+            questions,
+            step: 0,
+            cursor: 0,
+            ticked: Vec::new(),
+            answers: Vec::new(),
+        };
+        pending.reset_step();
+        pending
+    }
+
+    pub fn current(&self) -> Option<&AgentQuestion> {
+        self.questions.get(self.step)
+    }
+
+    /// Clears the highlight and ticks for the question now on screen.
+    pub fn reset_step(&mut self) {
+        self.cursor = 0;
+        self.ticked = vec![false; self.current().map_or(0, |q| q.options.len())];
+    }
+
+    /// Moves the highlight by `delta` rows, stopping at the first and last option.
+    pub fn move_cursor(&mut self, delta: isize) {
+        let count = self.ticked.len();
+        if count == 0 {
+            return;
+        }
+        self.cursor = (self.cursor as isize + delta).clamp(0, count as isize - 1) as usize;
+    }
+
+    /// Ticks or unticks an option of a multi-select question.
+    pub fn toggle(&mut self, index: usize) {
+        if let Some(ticked) = self.ticked.get_mut(index) {
+            *ticked = !*ticked;
+        }
+    }
+
+    /// The options that fit in `rows`, kept around the highlight.
+    pub fn visible_range(&self, rows: usize) -> std::ops::Range<usize> {
+        option_window(self.cursor, self.ticked.len(), rows)
+    }
+
+    /// The labels the user has picked for the question on screen. A multi-select with nothing
+    /// ticked takes the highlighted option, so Enter always answers.
+    pub fn picked_labels(&self) -> Vec<String> {
+        let Some(question) = self.current() else {
+            return Vec::new();
+        };
+        if question.multi_select && self.ticked.iter().any(|t| *t) {
+            question
+                .options
+                .iter()
+                .zip(&self.ticked)
+                .filter(|(_, ticked)| **ticked)
+                .map(|(o, _)| o.label.clone())
+                .collect()
+        } else {
+            question
+                .options
+                .get(self.cursor)
+                .map(|o| vec![o.label.clone()])
+                .unwrap_or_default()
+        }
+    }
 }
 
 /// Something in the top bar that reacts to a click.
@@ -358,6 +466,10 @@ pub(crate) const SLASH_COMMANDS: &[(&str, &str)] = &[
         "/btw",
         "Message a running agent mid-turn (/btw [agent|cli|all] <text>)",
     ),
+    (
+        "/voice",
+        "Hands-free voice-to-text (Ctrl+Space), or /voice setup",
+    ),
     ("/help", "Shortcuts, or ask about kern (/help <question>)"),
     ("/quit", "Exit kern"),
 ];
@@ -456,6 +568,8 @@ pub struct UiRegions {
     pub mode_list_pane: Rect,
     pub consent_modal: Rect,
     pub consent_list_pane: Rect,
+    pub question_modal: Rect,
+    pub question_list_pane: Rect,
     pub config_editor_modal: Rect,
     pub top_chips: Vec<(Rect, TopChip)>,
     pub sidebar_rows: Vec<(u16, SidebarRow)>,
@@ -474,6 +588,14 @@ impl UiRegions {
 
 pub struct AppState {
     pub workspace: PathBuf,
+    /// Hands-free (voice-to-text) state, and the recorder while a clip is being captured.
+    pub voice: super::voice::VoiceState,
+    pub voice_recorder: Option<super::voice::Recorder>,
+    pub voice_live: Option<super::voice::VoiceLiveSpan>,
+    pub next_voice_session_id: u64,
+    pub voice_setup: super::voice_setup::VoiceSetupState,
+    /// Whether the terminal reports key release, which hold-to-talk needs.
+    pub keyboard_release_events: bool,
     pub config: Config,
     pub focus: FocusPane,
     pub sessions: Vec<SessionRecord>,
@@ -505,6 +627,10 @@ pub struct AppState {
     pub worker_index: HashMap<String, usize>,
     pub pending_plan: Option<PendingPlan>,
     pub permissions: VecDeque<PendingPermission>,
+    /// Questions waiting for an answer; the picker shows the front one.
+    pub questions: VecDeque<PendingQuestion>,
+    /// The run whose turn asked a question mid-turn, so its final reply does not ask again.
+    pub mid_turn_asked_run: Option<u64>,
     pub agents: Vec<AgentTask>,
     pub agent_root: Option<PathBuf>,
     pub agent_aborts: HashMap<String, AbortHandle>,
@@ -657,11 +783,19 @@ impl AppState {
             live_streams: Vec::new(),
             live_stream_index: HashMap::new(),
             spinner_frame: 0,
+            voice: super::voice::VoiceState::Off,
+            voice_recorder: None,
+            voice_live: None,
+            next_voice_session_id: 1,
+            voice_setup: super::voice_setup::VoiceSetupState::default(),
+            keyboard_release_events: false,
             busy_started_at: None,
             workers: Vec::new(),
             worker_index: HashMap::new(),
             pending_plan: None,
             permissions: VecDeque::new(),
+            questions: VecDeque::new(),
+            mid_turn_asked_run: None,
             agents: Vec::new(),
             agent_root: None,
             agent_aborts: HashMap::new(),
@@ -808,7 +942,8 @@ impl AppState {
         self.view(id);
     }
 
-    /// Denies every permission request still waiting for `owner`.
+    /// Denies every permission request still waiting for `owner`, and leaves unanswered every
+    /// mid-turn question from it. Post-turn choices belong to no run, so `None` drops them too.
     pub fn deny_permissions(&mut self, owner: Option<&str>) {
         let (denied, kept): (VecDeque<_>, VecDeque<_>) = std::mem::take(&mut self.permissions)
             .into_iter()
@@ -816,6 +951,19 @@ impl AppState {
         self.permissions = kept;
         for p in denied {
             let _ = p.request.reply.send(PermissionDecision::Deny);
+        }
+
+        let (dropped, kept): (VecDeque<_>, VecDeque<_>) = std::mem::take(&mut self.questions)
+            .into_iter()
+            .partition(|q| match &q.source {
+                QuestionSource::MidTurn { owner: o, .. } => o.as_deref() == owner,
+                QuestionSource::PostTurn { .. } => owner.is_none(),
+            });
+        self.questions = kept;
+        for q in dropped {
+            if let QuestionSource::MidTurn { reply, .. } = q.source {
+                let _ = reply.send(None);
+            }
         }
     }
 

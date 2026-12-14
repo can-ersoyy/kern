@@ -11,8 +11,9 @@ use tokio::sync::{mpsc, oneshot};
 use crate::config::PermissionMode;
 use crate::providers::control::{next_command, sleep_until, TurnCommand, TurnControl, STOP_GRACE};
 use crate::providers::{
-    extract_json_object, looks_like_rate_limit, LiveQuotaProbe, PermissionDecision,
-    ProviderAdapter, ProviderRequest, QuotaBucket, StreamEvent, ToolPermissionRequest, TurnOutcome,
+    extract_json_object, looks_like_rate_limit, AgentOption, AgentQuestion, InteractionRequest,
+    LiveQuotaProbe, PermissionDecision, PermissionTx, ProviderAdapter, ProviderRequest,
+    QuestionRequest, QuotaBucket, StreamEvent, ToolPermissionRequest, TurnOutcome,
 };
 use crate::setup::find_in_path;
 use crate::storage::UsageStats;
@@ -279,8 +280,11 @@ impl ProviderAdapter for ClaudeAdapter {
         req: ProviderRequest,
         tx: mpsc::UnboundedSender<StreamEvent>,
     ) -> Result<TurnOutcome> {
-        let interactive_perms =
-            req.permission_mode == PermissionMode::Code && req.permission_tx.is_some();
+        // Plan mode is interactive too: its questions and plan approval come through kern.
+        let interactive_perms = matches!(
+            req.permission_mode,
+            PermissionMode::Code | PermissionMode::Ask
+        ) && req.permission_tx.is_some();
         // With stdin open, the turn takes btw messages and stops cleanly.
         let live_input = interactive_perms || req.control.is_some();
 
@@ -301,8 +305,13 @@ impl ProviderAdapter for ClaudeAdapter {
             cmd.arg("--input-format").arg("stream-json");
         }
         if interactive_perms {
+            let mode = if req.permission_mode == PermissionMode::Ask {
+                "plan"
+            } else {
+                "acceptEdits"
+            };
             cmd.arg("--permission-mode")
-                .arg("acceptEdits")
+                .arg(mode)
                 .arg("--permission-prompt-tool")
                 .arg("stdio");
         } else {
@@ -381,6 +390,8 @@ impl ProviderAdapter for ClaudeAdapter {
         // process that ignores a stop.
         let mut deadline: Option<(tokio::time::Instant, Deadline)> = None;
         let mut usage_so_far = UsageStats::default();
+        // Plan mode stays read-only until the user approves the plan through ExitPlanMode.
+        let mut plan_approved = false;
 
         loop {
             let line = tokio::select! {
@@ -428,20 +439,32 @@ impl ProviderAdapter for ClaudeAdapter {
                 if let Some((request_id, tool_name, raw_input, summary)) =
                     parse_claude_control_request(&line)
                 {
-                    let decision = if let Some(ref ptx) = req.permission_tx {
-                        let (rtx, rrx) = oneshot::channel();
-                        let _ = ptx.send(ToolPermissionRequest {
-                            provider: "claude".to_string(),
-                            tool_name,
-                            input_summary: summary,
-                            reply: rtx,
-                        });
-                        rrx.await.unwrap_or(PermissionDecision::Deny)
+                    let resp_line = if let Some(questions) =
+                        claude_questions(&tool_name, &raw_input)
+                    {
+                        let answer = ask_user(req.permission_tx.as_ref(), questions.clone()).await;
+                        let inner = question_reply(&tool_name, &questions, &raw_input, answer);
+                        plan_approved |=
+                            inner["behavior"] == "allow" && tool_name == EXIT_PLAN_MODE;
+                        control_response_line(&request_id, inner)
+                    } else if req.permission_mode == PermissionMode::Ask && !plan_approved {
+                        control_response_line(&request_id, plan_mode_denial())
                     } else {
-                        PermissionDecision::Deny
+                        let decision = if let Some(ref ptx) = req.permission_tx {
+                            let (rtx, rrx) = oneshot::channel();
+                            let _ =
+                                ptx.send(InteractionRequest::Permission(ToolPermissionRequest {
+                                    provider: "claude".to_string(),
+                                    tool_name,
+                                    input_summary: summary,
+                                    reply: rtx,
+                                }));
+                            rrx.await.unwrap_or(PermissionDecision::Deny)
+                        } else {
+                            PermissionDecision::Deny
+                        };
+                        format_claude_control_response(&request_id, decision, &raw_input)
                     };
-                    let resp_line =
-                        format_claude_control_response(&request_id, decision, &raw_input);
                     write_stdin(&mut child_stdin, &resp_line).await;
                     continue;
                 }
@@ -561,9 +584,21 @@ impl ProviderAdapter for ClaudeAdapter {
     }
 
     async fn probe_quota(&self) -> Result<Option<LiveQuotaProbe>> {
-        // Claude Code does not expose a subscription remaining-% CLI command;
-        // QuotaManager combines local SQLite ledger + configured caps + rate-limit cooldowns.
-        Ok(None)
+        // The in-session `/usage` command reports the subscription limits; print mode runs it too.
+        if !self.is_available() {
+            return Ok(None);
+        }
+        let out = Command::new(&self.binary)
+            .arg("-p")
+            .arg("/usage")
+            .stdin(Stdio::null())
+            .output()
+            .await?;
+        if !out.status.success() {
+            return Ok(None);
+        }
+        let raw = String::from_utf8_lossy(&out.stdout);
+        Ok(parse_claude_usage_text(&raw))
     }
 
     async fn list_models(&self) -> Result<Vec<String>> {
@@ -576,6 +611,43 @@ impl ProviderAdapter for ClaudeAdapter {
             "opus".to_string(),
         ])
     }
+}
+
+/// Reads the "Current session" (5h) and "Current week (all models)" lines of `claude -p /usage`,
+/// e.g. `Current session: 61% used · 4h 47m of 5h · resets …`. Returns `None` if neither is found.
+pub fn parse_claude_usage_text(text: &str) -> Option<LiveQuotaProbe> {
+    let used_percent = |line: &str| -> Option<f64> {
+        let pct = line.split('%').next()?;
+        let digits = pct.rsplit(|c: char| !(c.is_ascii_digit() || c == '.')).next()?;
+        digits.parse::<f64>().ok()
+    };
+    let mut buckets = Vec::new();
+    for line in text.lines().map(str::trim) {
+        let (window, rest) = if let Some(rest) = line.strip_prefix("Current session:") {
+            ("5h", rest)
+        } else if let Some(rest) = line.strip_prefix("Current week (all models):") {
+            ("weekly", rest)
+        } else {
+            continue;
+        };
+        if let Some(used) = used_percent(rest) {
+            buckets.push(QuotaBucket {
+                label: window.to_string(),
+                window: window.to_string(),
+                remaining_fraction: ((100.0 - used) / 100.0).clamp(0.0, 1.0),
+                reset_time: None,
+            });
+        }
+    }
+    if buckets.is_empty() {
+        return None;
+    }
+    Some(LiveQuotaProbe {
+        buckets,
+        today_cost_usd: None,
+        today_tokens: None,
+        summary_note: Some("Live usage via `claude -p /usage`".to_string()),
+    })
 }
 
 /// One of Claude's subscription limits, from a `rate_limit_event`. Its `utilization` may be a
@@ -661,6 +733,11 @@ pub fn format_claude_control_response(
             "message": "Denied by user in kern",
         }),
     };
+    control_response_line(request_id, inner)
+}
+
+/// The control response line for one request, with `inner` as its `response` body.
+fn control_response_line(request_id: &str, inner: Value) -> String {
     let resp = json!({
         "type": "control_response",
         "response": {
@@ -672,6 +749,136 @@ pub fn format_claude_control_response(
     let mut s = resp.to_string();
     s.push('\n');
     s
+}
+
+/// The plan approval Claude asks for through ExitPlanMode.
+const EXIT_PLAN_MODE: &str = "ExitPlanMode";
+const PLAN_APPROVE: &str = "Yes, implement the plan";
+const PLAN_REVISE: &str = "No, keep planning";
+
+/// The questions a control request asks the user, when it is one of Claude's question tools.
+/// `None` for every other tool, including questions in a shape kern cannot show.
+pub fn claude_questions(tool_name: &str, input: &Value) -> Option<Vec<AgentQuestion>> {
+    match tool_name {
+        "AskUserQuestion" => parse_ask_user_questions(input),
+        EXIT_PLAN_MODE => Some(vec![AgentQuestion {
+            header: "Plan".to_string(),
+            question: "Claude's plan is ready. Implement it?".to_string(),
+            options: vec![
+                AgentOption {
+                    label: PLAN_APPROVE.to_string(),
+                    description: "Leaves plan mode. Edits still ask before they run.".to_string(),
+                },
+                AgentOption {
+                    label: PLAN_REVISE.to_string(),
+                    description: "Claude keeps planning and revises the plan.".to_string(),
+                },
+            ],
+            multi_select: false,
+        }]),
+        _ => None,
+    }
+}
+
+/// Reads `AskUserQuestion`'s `questions`. Every question must have text and choices.
+fn parse_ask_user_questions(input: &Value) -> Option<Vec<AgentQuestion>> {
+    let raw = input.get("questions")?.as_array()?;
+    let parsed: Vec<AgentQuestion> = raw
+        .iter()
+        .filter_map(|q| {
+            let question = q.get("question")?.as_str()?.trim().to_string();
+            let options: Vec<AgentOption> = q
+                .get("options")?
+                .as_array()?
+                .iter()
+                .filter_map(|o| {
+                    let label = o.get("label")?.as_str()?.trim().to_string();
+                    let description = o
+                        .get("description")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .trim()
+                        .to_string();
+                    (!label.is_empty()).then_some(AgentOption { label, description })
+                })
+                .collect();
+            (!question.is_empty() && !options.is_empty()).then(|| AgentQuestion {
+                header: q
+                    .get("header")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string(),
+                question,
+                options,
+                multi_select: q
+                    .get("multiSelect")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
+            })
+        })
+        .collect();
+    (!parsed.is_empty() && parsed.len() == raw.len()).then_some(parsed)
+}
+
+/// Asks the app and waits. `None` when there is no app to ask, or the user declined.
+async fn ask_user(
+    permission_tx: Option<&PermissionTx>,
+    questions: Vec<AgentQuestion>,
+) -> Option<Vec<Vec<String>>> {
+    let ptx = permission_tx?;
+    let (reply, rx) = oneshot::channel();
+    ptx.send(InteractionRequest::Question(QuestionRequest {
+        provider: "claude".to_string(),
+        questions,
+        reply,
+    }))
+    .ok()?;
+    rx.await.ok().flatten()
+}
+
+/// The `response` body that answers a question tool. ExitPlanMode is allowed only when the
+/// user picks to implement the plan. AskUserQuestion gets its answers keyed by question text.
+fn question_reply(
+    tool_name: &str,
+    questions: &[AgentQuestion],
+    raw_input: &Value,
+    answer: Option<Vec<Vec<String>>>,
+) -> Value {
+    let Some(answer) = answer else {
+        return json!({
+            "behavior": "deny",
+            "message": "The user did not answer in kern. Carry on without this answer, or ask again in your reply.",
+        });
+    };
+    if tool_name == EXIT_PLAN_MODE {
+        let approved =
+            answer.first().and_then(|a| a.first()).map(String::as_str) == Some(PLAN_APPROVE);
+        return if approved {
+            json!({ "behavior": "allow", "updatedInput": raw_input })
+        } else {
+            json!({
+                "behavior": "deny",
+                "message": "The user wants to keep planning. Revise the plan, then ask for approval again.",
+            })
+        };
+    }
+    let answers: serde_json::Map<String, Value> = questions
+        .iter()
+        .zip(answer.iter())
+        .map(|(q, picked)| (q.question.clone(), json!(picked.join(", "))))
+        .collect();
+    json!({
+        "behavior": "allow",
+        "updatedInput": { "questions": raw_input.get("questions").cloned().unwrap_or(Value::Null), "answers": answers },
+    })
+}
+
+/// Plan mode refuses tools that could change anything until the plan is approved.
+fn plan_mode_denial() -> Value {
+    json!({
+        "behavior": "deny",
+        "message": "This session is in plan mode, so tools that change files or run commands are off. Keep to read-only work, or finish the plan and call ExitPlanMode for approval.",
+    })
 }
 
 #[cfg(test)]
@@ -813,6 +1020,179 @@ done
     }
 
     #[test]
+    fn reads_ask_user_question_and_answers_it_by_question_text() {
+        let input = json!({"questions": [{
+            "question": "Which storage?",
+            "header": "Storage",
+            "multiSelect": false,
+            "options": [
+                {"label": "SQLite", "description": "one file"},
+                {"label": "Postgres", "description": "a server"},
+            ],
+        }]});
+        let questions = claude_questions("AskUserQuestion", &input).unwrap();
+        assert_eq!(questions[0].question, "Which storage?");
+        assert_eq!(questions[0].header, "Storage");
+        assert_eq!(questions[0].options[1].label, "Postgres");
+        assert!(!questions[0].multi_select);
+
+        let reply = question_reply(
+            "AskUserQuestion",
+            &questions,
+            &input,
+            Some(vec![vec!["Postgres".to_string()]]),
+        );
+        assert_eq!(reply["behavior"], "allow");
+        assert_eq!(
+            reply["updatedInput"]["answers"]["Which storage?"],
+            "Postgres"
+        );
+        assert_eq!(reply["updatedInput"]["questions"][0]["header"], "Storage");
+    }
+
+    #[test]
+    fn multi_select_answers_join_the_labels() {
+        let input = json!({"questions": [{
+            "question": "Which checks?",
+            "multiSelect": true,
+            "options": [{"label": "fmt"}, {"label": "clippy"}],
+        }]});
+        let questions = claude_questions("AskUserQuestion", &input).unwrap();
+        let picked = vec![vec!["fmt".to_string(), "clippy".to_string()]];
+        let reply = question_reply("AskUserQuestion", &questions, &input, Some(picked));
+        assert_eq!(
+            reply["updatedInput"]["answers"]["Which checks?"],
+            "fmt, clippy"
+        );
+    }
+
+    #[test]
+    fn a_question_without_choices_is_not_shown() {
+        let input = json!({"questions": [{"question": "Anything else?", "options": []}]});
+        assert!(claude_questions("AskUserQuestion", &input).is_none());
+        let no_text = json!({"questions": [{"question": " ", "options": [{"label": "x"}]}]});
+        assert!(claude_questions("AskUserQuestion", &no_text).is_none());
+    }
+
+    #[test]
+    fn a_declined_question_is_denied_so_claude_carries_on() {
+        let input = json!({"questions": [{"question": "Q?", "options": [{"label": "x"}]}]});
+        let questions = claude_questions("AskUserQuestion", &input).unwrap();
+        let reply = question_reply("AskUserQuestion", &questions, &input, None);
+        assert_eq!(reply["behavior"], "deny");
+    }
+
+    #[test]
+    fn exit_plan_mode_is_allowed_only_when_the_user_chooses_to_implement() {
+        let input = json!({"plan": "1. do it"});
+        let questions = claude_questions("ExitPlanMode", &input).unwrap();
+        assert_eq!(questions[0].options[0].label, PLAN_APPROVE);
+
+        let approved = question_reply(
+            "ExitPlanMode",
+            &questions,
+            &input,
+            Some(vec![vec![PLAN_APPROVE.to_string()]]),
+        );
+        assert_eq!(approved["behavior"], "allow");
+        assert_eq!(approved["updatedInput"]["plan"], "1. do it");
+
+        let revise = question_reply(
+            "ExitPlanMode",
+            &questions,
+            &input,
+            Some(vec![vec![PLAN_REVISE.to_string()]]),
+        );
+        assert_eq!(revise["behavior"], "deny");
+        let silent = question_reply("ExitPlanMode", &questions, &input, None);
+        assert_eq!(silent["behavior"], "deny");
+    }
+
+    #[test]
+    fn other_tools_are_not_questions() {
+        assert!(claude_questions("Bash", &json!({"command": "ls"})).is_none());
+    }
+
+    /// A stand-in for `claude` in plan mode: it asks to run a shell command, then asks a
+    /// question. Every reply it receives is written to `out`, one line each.
+    fn fake_plan_claude(dir: &std::path::Path, out: &std::path::Path) -> String {
+        use std::os::unix::fs::PermissionsExt;
+        let path = dir.join("claude");
+        let script = format!(
+            r#"#!/bin/sh
+out='{out}'
+read_reply() {{ IFS= read -r reply; printf '%s\n' "$reply" >> "$out"; }}
+while IFS= read -r line; do
+  case "$line" in
+    *'"user"'*)
+      printf '%s\n' '{{"type":"control_request","request_id":"bash-1","request":{{"subtype":"can_use_tool","tool_name":"Bash","input":{{"command":"rm -rf /tmp/nothing"}}}}}}'
+      read_reply
+      printf '%s\n' '{{"type":"control_request","request_id":"q-1","request":{{"subtype":"can_use_tool","tool_name":"AskUserQuestion","input":{{"questions":[{{"question":"Which?","header":"H","multiSelect":false,"options":[{{"label":"A","description":""}},{{"label":"B","description":""}}]}}]}}}}}}'
+      read_reply
+      printf '%s\n' '{{"type":"result","is_error":false,"result":"done","session_id":"s1"}}'
+      ;;
+  esac
+done
+"#,
+            out = out.display()
+        );
+        std::fs::write(&path, script).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        path.to_string_lossy().to_string()
+    }
+
+    #[tokio::test]
+    async fn plan_mode_refuses_tools_and_answers_a_question_through_the_app() {
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("replies.txt");
+        let adapter = ClaudeAdapter::new(fake_plan_claude(dir.path(), &out));
+        let hub = crate::providers::control::ControlHub::default();
+        let (ptx, mut prx) = mpsc::unbounded_channel();
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let req = ProviderRequest {
+            permission_mode: PermissionMode::Ask,
+            permission_tx: Some(ptx),
+            ..request(dir.path(), &hub)
+        };
+        let turn = tokio::spawn(async move { adapter.run_turn("w", req, tx).await });
+
+        // The shell command never reaches the app: plan mode refuses it on its own.
+        let Some(InteractionRequest::Question(question)) = prx.recv().await else {
+            panic!("the question should reach the app first");
+        };
+        assert_eq!(question.questions[0].question, "Which?");
+        question
+            .reply
+            .send(Some(vec![vec!["B".to_string()]]))
+            .unwrap();
+
+        let outcome = turn.await.unwrap().unwrap();
+        assert_eq!(outcome.final_text, "done");
+        assert!(
+            prx.try_recv().is_err(),
+            "no permission prompt for the refused tool"
+        );
+
+        let replies = std::fs::read_to_string(&out).unwrap();
+        let mut lines = replies
+            .lines()
+            .map(|l| serde_json::from_str::<Value>(l).unwrap());
+        let refused = lines.next().unwrap();
+        assert_eq!(refused["response"]["request_id"], "bash-1");
+        assert_eq!(refused["response"]["response"]["behavior"], "deny");
+        assert!(refused["response"]["response"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("plan mode"));
+        let answered = lines.next().unwrap();
+        assert_eq!(answered["response"]["request_id"], "q-1");
+        assert_eq!(
+            answered["response"]["response"]["updatedInput"]["answers"]["Which?"],
+            "B"
+        );
+    }
+
+    #[test]
     fn parses_and_formats_claude_control_permission_exchange() {
         let line = r#"{"type":"control_request","request_id":"req-1","request":{"subtype":"can_use_tool","tool_name":"Bash","input":{"command":"cargo test"}}}"#;
         let (rid, tool, raw, summary) = parse_claude_control_request(line).unwrap();
@@ -829,5 +1209,26 @@ done
             parsed["response"]["response"]["updatedInput"]["command"],
             "cargo test"
         );
+    }
+}
+
+#[cfg(test)]
+mod usage_probe_tests {
+    use super::parse_claude_usage_text;
+
+    #[test]
+    fn reads_session_and_weekly_usage_from_slash_usage() {
+        let text = "You are currently using your subscription\n\nCurrent session: 61% used · 4h 47m of 5h · resets Dec 14, 11:30pm (Arctic/Longyearbyen)\nCurrent week (all models): 31% used · day 6 of 7 · resets Dec 16, 5am (Arctic/Longyearbyen)\n";
+        let probe = parse_claude_usage_text(text).expect("usage lines present");
+        assert_eq!(probe.buckets.len(), 2);
+        assert_eq!(probe.buckets[0].window, "5h");
+        assert!((probe.buckets[0].remaining_fraction - 0.39).abs() < 1e-9);
+        assert_eq!(probe.buckets[1].window, "weekly");
+        assert!((probe.buckets[1].remaining_fraction - 0.69).abs() < 1e-9);
+    }
+
+    #[test]
+    fn no_usage_lines_yields_none() {
+        assert!(parse_claude_usage_text("hello\n").is_none());
     }
 }
