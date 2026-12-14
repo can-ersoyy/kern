@@ -1669,27 +1669,36 @@ pub(crate) fn copy_active_content(app: &mut AppState, bg_tx: &mpsc::UnboundedSen
     };
 
     match text_opt {
-        Some(text) if !text.is_empty() => {
-            let len = text.len();
-            app.status_message = format!("Copying {label} ({len} chars)...");
-            let tx = bg_tx.clone();
-            if has_clipboard_tool() {
-                tokio::task::spawn_blocking(move || {
-                    let msg = match copy_to_clipboard(&text) {
-                        Ok(tool) => format!("Copied {label} ({len} chars) via {tool}"),
-                        Err(e) => format!("Copy failed: {e}"),
-                    };
-                    let _ = tx.send(BgMsg::Status(msg));
-                });
-            } else {
-                // Containers and SSH have no clipboard tool; ask the terminal itself.
-                app.osc52 = Some(text);
-                app.status_message = format!("Copied {label} ({len} chars) via the terminal");
-            }
-        }
+        Some(text) if !text.is_empty() => copy_text(app, bg_tx, label, text),
         _ => {
-            app.status_message = format!("No {label} to copy yet (press F3 to drag-select text)");
+            app.status_message = format!("No {label} to copy yet (drag over text to copy it)");
         }
+    }
+}
+
+/// Puts `text` on the clipboard, with a clipboard tool when there is one, else through the
+/// terminal (OSC 52).
+pub(crate) fn copy_text(
+    app: &mut AppState,
+    bg_tx: &mpsc::UnboundedSender<BgMsg>,
+    label: &'static str,
+    text: String,
+) {
+    let len = text.chars().count();
+    app.status_message = format!("Copying {label} ({len} chars)...");
+    let tx = bg_tx.clone();
+    if has_clipboard_tool() {
+        tokio::task::spawn_blocking(move || {
+            let msg = match copy_to_clipboard(&text) {
+                Ok(tool) => format!("Copied {label} ({len} chars) via {tool}"),
+                Err(e) => format!("Copy failed: {e}"),
+            };
+            let _ = tx.send(BgMsg::Status(msg));
+        });
+    } else {
+        // Containers and SSH have no clipboard tool; ask the terminal itself.
+        app.osc52 = Some(text);
+        app.status_message = format!("Copied {label} ({len} chars) via the terminal");
     }
 }
 

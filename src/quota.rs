@@ -9,6 +9,52 @@ use crate::config::Config;
 use crate::providers::{LiveQuotaProbe, ProviderRegistry, QuotaBucket};
 use crate::storage::{CooldownRecord, Storage, UsageStats};
 
+/// One rolling limit window (5 hours or a week), as the sidebar shows it.
+#[derive(Debug, Clone, Default)]
+pub struct WindowLimit {
+    /// Share of the window left, when the CLI reports it or a token cap is configured. When a
+    /// CLI reports several limits for the same window (agy has one per model family), the
+    /// tightest one.
+    pub left: Option<f64>,
+    pub resets: Option<DateTime<Utc>>,
+    /// Tokens kern itself spent in the window.
+    pub used_tokens: u64,
+}
+
+impl WindowLimit {
+    fn from(buckets: &[&QuotaBucket], cap: Option<u64>, used_tokens: u64) -> Self {
+        if let Some(b) = buckets
+            .iter()
+            .min_by(|a, b| a.remaining_fraction.total_cmp(&b.remaining_fraction))
+        {
+            return Self {
+                left: Some(b.remaining_fraction.clamp(0.0, 1.0)),
+                resets: b.reset_time,
+                used_tokens,
+            };
+        }
+        let left = cap
+            .filter(|c| *c > 0)
+            .map(|c| (c.saturating_sub(used_tokens) as f64 / c as f64).clamp(0.0, 1.0));
+        Self {
+            left,
+            resets: None,
+            used_tokens,
+        }
+    }
+}
+
+/// Whether a limit's window is the 5-hour one, else the weekly one, else neither.
+fn is_five_hour(window: &str) -> bool {
+    let w = window.to_ascii_lowercase();
+    w.starts_with("5h") || w.contains("five")
+}
+
+fn is_weekly(window: &str) -> bool {
+    let w = window.to_ascii_lowercase();
+    w.contains("week") || w.contains("seven") || w.starts_with("7d")
+}
+
 #[allow(dead_code)]
 #[derive(Debug, Clone)]
 pub struct ProviderQuotaStatus {
@@ -22,6 +68,8 @@ pub struct ProviderQuotaStatus {
     pub today_tokens: u64,
     pub five_hour_tokens: u64,
     pub weekly_tokens: u64,
+    pub five_hour: WindowLimit,
+    pub weekly: WindowLimit,
     pub daily_budget_usd: Option<f64>,
     pub effective_remaining: Option<f64>,
     pub cooldown: Option<CooldownRecord>,
@@ -212,6 +260,12 @@ impl QuotaManager {
                 }
             }
 
+            let pick = |f: fn(&str) -> bool| -> Vec<&QuotaBucket> {
+                buckets.iter().filter(|b| f(&b.window)).collect()
+            };
+            let five_hour = WindowLimit::from(&pick(is_five_hour), cap_5h, ledger_5h.total_tokens());
+            let weekly = WindowLimit::from(&pick(is_weekly), cap_week, ledger_week.total_tokens());
+
             let effective_remaining = fractions.into_iter().reduce(f64::min);
 
             let (eligible, ineligible_reason) = if !installed {
@@ -248,6 +302,8 @@ impl QuotaManager {
                 today_tokens,
                 five_hour_tokens: ledger_5h.total_tokens(),
                 weekly_tokens: ledger_week.total_tokens(),
+                five_hour,
+                weekly,
                 daily_budget_usd: daily_budget,
                 effective_remaining,
                 cooldown,

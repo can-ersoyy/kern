@@ -10,6 +10,8 @@ pub const BG: Color = Color::Rgb(14, 15, 17);
 pub const PANEL: Color = Color::Rgb(19, 20, 22);
 pub const SURFACE: Color = Color::Rgb(27, 29, 33);
 pub const SELECT: Color = Color::Rgb(38, 41, 48);
+/// Text picked with the mouse.
+pub const SELECTION: Color = Color::Rgb(44, 66, 118);
 pub const BORDER: Color = Color::Rgb(48, 51, 58);
 pub const TEXT: Color = Color::Rgb(222, 224, 228);
 pub const DIM: Color = Color::Rgb(152, 156, 166);

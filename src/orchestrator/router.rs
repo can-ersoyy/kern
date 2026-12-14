@@ -586,6 +586,8 @@ mod tests {
                 today_tokens: 0,
                 five_hour_tokens: 0,
                 weekly_tokens: 0,
+                five_hour: Default::default(),
+                weekly: Default::default(),
                 daily_budget_usd: None,
                 effective_remaining: Some(if ok { 0.9 } else { 0.0 }),
                 cooldown: None,

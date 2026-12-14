@@ -1,14 +1,15 @@
+use ratatui::buffer::Buffer;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{
-    Block, BorderType, Borders, Clear, List, ListItem, Padding, Paragraph, Wrap,
+    Block, BorderType, Borders, Clear, List, ListItem, Padding, Paragraph, Widget, Wrap,
 };
 use ratatui::Frame;
 
 use crate::agents::{AgentEntry, AgentState, AgentTask};
 use crate::app::state::{
-    AppState, AutocompleteKind, ChatEntryKind, DividerDrag, FocusPane, SidebarRow, TopChip,
+    AppState, AutocompleteKind, ChatEntryKind, ChatSelection, DividerDrag, FocusPane, SidebarRow, TopChip,
 };
 use crate::config::{PermissionMode, RoutingMode};
 use crate::git::{DiffLineKind, FileStatus};
@@ -193,6 +194,8 @@ fn render_top_bar(frame: &mut Frame, area: Rect, app: &mut AppState) {
 
     let mut spans: Vec<Span> = vec![
         Span::styled(" ◆ kern ", bold(ACCENT)),
+        // The folder kern works in, written as a path so it doesn't read as the app's name.
+        Span::styled("./", fg(FAINT)),
         Span::styled(
             truncate_str(workspace, if wide { 22 } else { 12 }),
             bold(TEXT),
@@ -452,7 +455,10 @@ fn usage_lines(app: &AppState, width: usize) -> Vec<Line<'static>> {
         lines.push(Line::from(Span::styled("   checking limits…", fg(FAINT))));
         return lines;
     }
-    for q in &app.quotas {
+    // Alphabetical, so the CLIs keep their places.
+    let mut quotas: Vec<_> = app.quotas.iter().collect();
+    quotas.sort_by(|a, b| a.provider.cmp(&b.provider));
+    for q in quotas {
         let outside_tier = app.config.tier.is_some()
             && scoped
                 .as_ref()
@@ -486,64 +492,53 @@ fn usage_lines(app: &AppState, width: usize) -> Vec<Line<'static>> {
         if outside_tier || !q.installed {
             continue;
         }
-        // Each limit on its own line: a 5-hour window and a weekly one run out separately.
-        let label_w = q
-            .buckets
+        // Two bars: the 5-hour window and the weekly one run out separately.
+        let rows = [("5h", &q.five_hour), ("week", &q.weekly)];
+        let right: Vec<String> = rows
             .iter()
-            .map(|b| bucket_label(&b.label).chars().count())
-            .max()
-            .unwrap_or(0)
-            .min(12);
-        for b in &q.buckets {
-            let frac = b.remaining_fraction.clamp(0.0, 1.0);
-            let pct = format!("{:>4.0}%", frac * 100.0);
-            let reset = b
-                .reset_time
-                .map(|t| format!(" ↻{}", short_until(t)))
-                .unwrap_or_default();
-            let fixed = 3 + label_w + 1 + pct.chars().count();
-            let (bar, reset) = match width.checked_sub(fixed + reset.chars().count()) {
-                Some(bar) if bar >= 4 => (bar, reset),
-                _ => (width.saturating_sub(fixed).max(1), String::new()),
-            };
-            let filled = (frac * bar as f64).round() as usize;
-            let c = fraction_color(frac);
-            lines.push(Line::from(vec![
+            .map(|(_, w)| match w.left {
+                Some(f) => format!("{:>4.0}%", f * 100.0),
+                // No limit known: what kern itself spent in the window.
+                None => format!(" {} tok", short_count(w.used_tokens)),
+            })
+            .collect();
+        let right_w = right.iter().map(|r| r.chars().count()).max().unwrap_or(5);
+        let resets: Vec<String> = rows
+            .iter()
+            .map(|(_, w)| {
+                w.resets
+                    .map(|t| format!(" ↻{}", short_until(t)))
+                    .unwrap_or_default()
+            })
+            .collect();
+        let reset_w = resets.iter().map(|r| r.chars().count()).max().unwrap_or(0);
+        let fixed = 3 + 5 + right_w;
+        let (bar, show_reset) = match width.checked_sub(fixed + reset_w) {
+            Some(bar) if bar >= 4 => (bar, true),
+            _ => (width.saturating_sub(fixed).max(1), false),
+        };
+        for (((label, w), r), reset) in rows.iter().zip(&right).zip(&resets) {
+            let mut spans = vec![
                 Span::raw("   "),
-                Span::styled(
-                    format!(
-                        "{:<label_w$} ",
-                        truncate_str(&bucket_label(&b.label), label_w)
-                    ),
-                    fg(DIM),
-                ),
-                Span::styled("━".repeat(filled), fg(c)),
-                Span::styled("─".repeat(bar - filled), fg(BORDER)),
-                Span::styled(pct, fg(c)),
-                Span::styled(reset, fg(FAINT)),
-            ]));
-        }
-        if q.buckets.is_empty() {
-            // No limits reported yet: what kern itself has spent, per window.
-            let spent = format!(
-                "5h {} · week {} tok",
-                short_count(q.five_hour_tokens),
-                short_count(q.weekly_tokens)
-            );
-            lines.push(Line::from(vec![
-                Span::raw("   "),
-                Span::styled(truncate_str(&spent, width.saturating_sub(3)), fg(FAINT)),
-            ]));
-            if let Some(left) = left {
-                let bar = width.saturating_sub(9).max(1);
-                let filled = (left * bar as f64).round() as usize;
-                lines.push(Line::from(vec![
-                    Span::raw("   "),
-                    Span::styled("━".repeat(filled), fg(fraction_color(left))),
-                    Span::styled("─".repeat(bar - filled), fg(BORDER)),
-                    Span::styled(format!("{:>4.0}%", left * 100.0), fg(FAINT)),
-                ]));
+                Span::styled(format!("{label:<4} "), fg(DIM)),
+            ];
+            match w.left {
+                Some(frac) => {
+                    let c = fraction_color(frac);
+                    let filled = (frac * bar as f64).round() as usize;
+                    spans.push(Span::styled("━".repeat(filled), fg(c)));
+                    spans.push(Span::styled("─".repeat(bar - filled), fg(BORDER)));
+                    spans.push(Span::styled(format!("{r:>right_w$}"), fg(c)));
+                }
+                None => {
+                    spans.push(Span::styled("┄".repeat(bar), fg(BORDER)));
+                    spans.push(Span::styled(format!("{r:>right_w$}"), fg(FAINT)));
+                }
             }
+            if show_reset {
+                spans.push(Span::styled(reset.clone(), fg(FAINT)));
+            }
+            lines.push(Line::from(spans));
         }
     }
     lines
@@ -557,10 +552,6 @@ fn fraction_color(left: f64) -> Color {
     } else {
         RED
     }
-}
-
-fn bucket_label(label: &str) -> String {
-    label.replace("weekly", "week")
 }
 
 /// Time until `t`, shortly: 45m, 3h, 2d.
@@ -922,7 +913,28 @@ fn render_center_pane(frame: &mut Frame, area: Rect, app: &mut AppState) {
         app.chat_scroll = max_scroll;
         app.auto_scroll_chat = true;
     }
+    app.regions.chat_text = chat_area;
+    if let Some(sel) = app.chat_selection.as_mut() {
+        if sel.copy {
+            sel.copy = false;
+            let text = selected_text(&chat, chat_area.width, sel);
+            if !text.trim().is_empty() {
+                app.selection_to_copy = Some(text);
+            }
+        }
+    }
     frame.render_widget(chat.scroll((app.chat_scroll, 0)), chat_area);
+    if let Some(sel) = app.chat_selection {
+        let buf = frame.buffer_mut();
+        for y in 0..chat_area.height {
+            let line = app.chat_scroll as usize + y as usize;
+            for x in 0..chat_area.width {
+                if sel.contains(x, line) {
+                    buf[(chat_area.x + x, chat_area.y + y)].set_bg(SELECTION);
+                }
+            }
+        }
+    }
     if !app.auto_scroll_chat {
         let label = chip("↓ End for latest", bold(TEXT).bg(SELECT));
         let w = (label.width() as u16).min(chat_area.width);
@@ -1027,6 +1039,36 @@ fn render_center_pane(frame: &mut Frame, area: Rect, app: &mut AppState) {
             .min(input_area.bottom().saturating_sub(2));
         frame.set_cursor_position((cx, cy));
     }
+}
+
+/// The text a selection covers, as the transcript draws it: wrapped lines become separate
+/// lines, and trailing blanks are dropped. Lines scrolled out of view are included.
+fn selected_text(chat: &Paragraph<'_>, width: u16, sel: &ChatSelection) -> String {
+    let ((c0, l0), (c1, l1)) = sel.ordered();
+    // Draw just the selected lines, at most a few thousand of them, off screen.
+    let rows = (l1 - l0 + 1).min(4000) as u16;
+    let area = Rect::new(0, 0, width.max(1), rows);
+    let mut buf = Buffer::empty(area);
+    let Ok(first) = u16::try_from(l0) else {
+        return String::new();
+    };
+    chat.clone().scroll((first, 0)).render(area, &mut buf);
+    let mut out = Vec::new();
+    for y in 0..rows {
+        let line = l0 + y as usize;
+        let from = if line == l0 { c0 } else { 0 };
+        let to = if line == l1 { c1 } else { area.width - 1 };
+        let mut text = String::new();
+        let mut x = from;
+        while x <= to && x < area.width {
+            let sym = buf[(x, y)].symbol();
+            text.push_str(sym);
+            // A wide character covers the next cell too, which holds a blank.
+            x += Span::raw(sym).width().max(1) as u16;
+        }
+        out.push(text.trim_end().to_string());
+    }
+    out.join("\n")
 }
 
 fn render_autocomplete_popup(

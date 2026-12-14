@@ -2,6 +2,8 @@
 
 **A self-contained multi-agent orchestrator for the terminal**
 
+![kern in Council mode: claude, agy and opencode work on the same question in parallel](assets/kern-demo.gif)
+
 ---
 
 ## Why `kern`?
@@ -73,10 +75,10 @@ You don't have to wait for a turn to finish, or stop everything, to change cours
 
 ### Terminal UI
 
-- **Left**: agents with their status, sessions, and usage per CLI. Each limit has its own line, with its percentage left and the time until it resets, so a 5-hour window and a weekly limit don't hide each other. Claude's limits are read from what it reports during turns. The limits refresh every 30 seconds while something runs, every 2 minutes otherwise, and after each turn.
+- **Left**: agents with their status, sessions, and usage per CLI. Each CLI gets two bars, its 5-hour limit and its weekly limit, with the percentage left and the time until it resets. When a CLI reports several limits for one window (agy has one per model family), the bar shows the tightest. When no limit is known, the bar is dotted and shows the tokens kern spent in that window. Claude's limits are read from what it reports during turns. The limits refresh every 30 seconds while something runs, every 2 minutes otherwise, and after each turn.
 - **Center**: the transcript with Markdown rendering, and the prompt box with history, `@file` and `/` completion, and queueing while busy.
 - **Right**: subtask workers and the changed files of your workspace, or of the agent you are viewing. Open a file to see its diff.
-- Mouse clicks work on the mode, tier and permission labels, sidebar rows, diffs, and Merge / Discard. `F3` hands the mouse back to the terminal for selecting text.
+- Mouse clicks work on the mode, tier and permission labels, sidebar rows, diffs, and Merge / Discard. Drag over the transcript to select text: it is copied when you let go (through `wl-copy`, `xclip`, `xsel` or `pbcopy`, else through the terminal). `F3` hands the mouse back to the terminal entirely.
 
 ### Asking How to Use kern
 
@@ -88,13 +90,25 @@ Type **`/help <question>`**, for example `/help how do I merge an agent?`. This 
 
 ### Prerequisites
 
-- Rust toolchain (`cargo`, `rustc`)
 - At least one supported provider CLI installed and authenticated:
   - **Antigravity CLI**: `agy login`
   - **Claude Code**: `claude auth login`
   - **OpenCode**: `opencode auth login` (or built-in `opencode/*-free` models)
 
+### Download a Binary
+
+Prebuilt binaries are on the [Releases](https://github.com/can-ersoyy/kern/releases) page: Linux (x86_64, ARM64; static, any distro), macOS (Intel, Apple Silicon) and Windows (x86_64, untested). Unpack the archive and put `kern` on your `PATH`:
+
+```bash
+tar -xzf kern-v*-x86_64-unknown-linux-musl.tar.gz
+install -m 755 kern-v*/kern ~/.local/bin/
+```
+
+On macOS, if Gatekeeper blocks the unsigned binary: `xattr -d com.apple.quarantine ~/.local/bin/kern`.
+
 ### Build from Source
+
+Needs a Rust toolchain (`cargo`, `rustc`).
 
 ```bash
 git clone <repo-url> kern

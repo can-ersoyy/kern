@@ -397,6 +397,39 @@ impl ConfigEditorState {
     }
 }
 
+/// A mouse selection in the transcript. Points are (column in the text area, transcript line
+/// counted from the top of the transcript), so the selection stays on its text while it scrolls.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ChatSelection {
+    pub anchor: (u16, usize),
+    pub head: (u16, usize),
+    /// The button is still down.
+    pub dragging: bool,
+    /// The button came up: copy the selection on the next frame.
+    pub copy: bool,
+}
+
+impl ChatSelection {
+    /// The two ends, first one first, ordered by line and then column.
+    pub fn ordered(&self) -> ((u16, usize), (u16, usize)) {
+        let key = |p: (u16, usize)| (p.1, p.0);
+        if key(self.anchor) <= key(self.head) {
+            (self.anchor, self.head)
+        } else {
+            (self.head, self.anchor)
+        }
+    }
+
+    /// Whether the cell at `col` on transcript line `line` is selected.
+    pub fn contains(&self, col: u16, line: usize) -> bool {
+        let ((c0, l0), (c1, l1)) = self.ordered();
+        if line < l0 || line > l1 {
+            return false;
+        }
+        (line > l0 || col >= c0) && (line < l1 || col <= c1)
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct UiRegions {
     pub top_bar: Rect,
@@ -407,6 +440,8 @@ pub struct UiRegions {
     pub sessions_pane: Rect,
     pub quotas_pane: Rect,
     pub chat_pane: Rect,
+    /// Where the transcript's text is drawn, inside the chat pane's margins.
+    pub chat_text: Rect,
     pub input_pane: Rect,
     pub workers_pane: Rect,
     pub diff_pane: Rect,
@@ -521,6 +556,10 @@ pub struct AppState {
     pub left_pct: u16,
     pub right_pct: u16,
     pub dragging_divider: Option<DividerDrag>,
+    /// Text being selected with the mouse in the transcript.
+    pub chat_selection: Option<ChatSelection>,
+    /// Text of a finished selection, read off the screen while drawing, waiting to be copied.
+    pub selection_to_copy: Option<String>,
     pub regions: UiRegions,
     pub should_quit: bool,
 }
@@ -664,6 +703,8 @@ impl AppState {
             left_pct: 22,
             right_pct: 30,
             dragging_divider: None,
+            chat_selection: None,
+            selection_to_copy: None,
             regions: UiRegions::default(),
             should_quit: false,
         }
@@ -1202,7 +1243,8 @@ pub fn build_usage_guide(config: &Config, setup_infos: &[ProviderSetupInfo]) -> 
            Enter             send, queues while busy\n\
            Shift+Enter       newline (also Ctrl+J)\n\
            Esc               stop everything\n\
-           F3 · Ctrl+Y       select text · copy last reply\n\
+           drag · Ctrl+Y     select and copy text · copy last reply\n\
+           F3                hand the mouse to the terminal\n\
            F5 F6 · F7        side panels · zoom diff\n\
            F8 · Tab          settings · move focus\n\
            @ and /           complete files and commands\n\

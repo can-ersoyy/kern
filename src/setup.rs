@@ -16,14 +16,44 @@ pub struct ProviderSetupInfo {
 }
 
 pub fn find_in_path(binary: &str) -> Option<String> {
-    let out = Command::new("which").arg(binary).output().ok()?;
-    if out.status.success() {
-        let path = String::from_utf8_lossy(&out.stdout).trim().to_string();
-        if !path.is_empty() {
-            return Some(path);
-        }
+    let given = std::path::Path::new(binary);
+    // On Windows a command may be `name.exe`, `name.cmd` and so on.
+    let exts: Vec<String> = if cfg!(windows) {
+        std::env::var("PATHEXT")
+            .unwrap_or_else(|_| ".EXE;.CMD;.BAT;.COM".to_string())
+            .split(';')
+            .filter(|e| !e.is_empty())
+            .map(|e| e.to_string())
+            .chain(std::iter::once(String::new()))
+            .collect()
+    } else {
+        vec![String::new()]
+    };
+    let candidates = |dir: &std::path::Path| -> Option<String> {
+        exts.iter()
+            .map(|ext| dir.join(format!("{binary}{ext}")))
+            .find(|p| is_executable(p))
+            .map(|p| p.to_string_lossy().to_string())
+    };
+    if given.components().count() > 1 {
+        return candidates(std::path::Path::new(""));
     }
-    None
+    std::env::split_paths(&std::env::var_os("PATH")?).find_map(|dir| candidates(&dir))
+}
+
+fn is_executable(path: &std::path::Path) -> bool {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        meta.is_file() && meta.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        meta.is_file()
+    }
 }
 
 pub fn inspect_providers(config: &Config) -> Vec<ProviderSetupInfo> {

@@ -27,7 +27,7 @@ use crate::agents::AgentState;
 use crate::app::agents;
 use crate::app::controller::*;
 use crate::app::state::{
-    AppState, ConfigEditorState, DividerDrag, FocusPane, ModePickerState, SidebarRow, TopChip,
+    AppState, ChatSelection, ConfigEditorState, DividerDrag, FocusPane, ModePickerState, SidebarRow, TopChip,
     UiRegions,
 };
 use crate::app::steer;
@@ -165,6 +165,10 @@ async fn event_loop(
         if dirty {
             terminal.draw(|f| ui::render(f, app))?;
             dirty = false;
+            if let Some(text) = app.selection_to_copy.take() {
+                copy_text(app, &bg_tx, "selection", text);
+                dirty = true;
+            }
         }
 
         if app.should_quit {
@@ -391,6 +395,7 @@ fn handle_mouse(
 
     match mouse.kind {
         MouseEventKind::Down(MouseButton::Left) => {
+            app.chat_selection = None;
             if app.setup_wizard.open || !app.permissions.is_empty() {
                 return;
             }
@@ -502,6 +507,15 @@ fn handle_mouse(
                 if let Some(id) = app.selected_agent.clone() {
                     agents::discard(app, &id, bg_tx);
                 }
+            } else if UiRegions::contains(app.regions.chat_text, col, row) {
+                app.focus = FocusPane::Center;
+                let at = chat_point(app, col, row);
+                app.chat_selection = Some(ChatSelection {
+                    anchor: at,
+                    head: at,
+                    dragging: true,
+                    copy: false,
+                });
             } else if UiRegions::contains(app.regions.chat_pane, col, row)
                 || UiRegions::contains(app.regions.input_pane, col, row)
             {
@@ -521,7 +535,20 @@ fn handle_mouse(
             }
         }
         MouseEventKind::Drag(MouseButton::Left) => {
-            if let Some(div) = app.dragging_divider {
+            if app.chat_selection.is_some_and(|s| s.dragging) {
+                // Past the top or bottom edge, scroll so the selection can keep going.
+                let text = app.regions.chat_text;
+                if row < text.y {
+                    app.auto_scroll_chat = false;
+                    app.chat_scroll = app.chat_scroll.saturating_sub(1);
+                } else if row >= text.bottom() {
+                    app.chat_scroll = app.chat_scroll.saturating_add(1).min(app.chat_max_scroll);
+                }
+                let at = chat_point(app, col, row);
+                if let Some(sel) = app.chat_selection.as_mut() {
+                    sel.head = at;
+                }
+            } else if let Some(div) = app.dragging_divider {
                 let total_w = app.regions.body_area.width.max(1);
                 let rel_x = col.saturating_sub(app.regions.body_area.x);
                 let pct = ((rel_x as u32 * 100) / total_w as u32) as u16;
@@ -540,6 +567,15 @@ fn handle_mouse(
         }
         MouseEventKind::Up(MouseButton::Left) => {
             app.dragging_divider = None;
+            if let Some(sel) = app.chat_selection.as_mut().filter(|s| s.dragging) {
+                sel.dragging = false;
+                if sel.anchor == sel.head {
+                    // A plain click selects nothing.
+                    app.chat_selection = None;
+                } else {
+                    sel.copy = true;
+                }
+            }
         }
         MouseEventKind::ScrollUp => {
             if app.config_editor.open {
@@ -595,6 +631,14 @@ fn handle_mouse(
         }
         _ => {}
     }
+}
+
+/// The transcript point under the mouse, clamped to the transcript's text area.
+fn chat_point(app: &AppState, col: u16, row: u16) -> (u16, usize) {
+    let text = app.regions.chat_text;
+    let x = col.clamp(text.x, text.right().saturating_sub(1)) - text.x;
+    let y = row.clamp(text.y, text.bottom().saturating_sub(1)) - text.y;
+    (x, app.chat_scroll as usize + y as usize)
 }
 
 fn click_top_bar(app: &mut AppState, col: u16, row: u16, storage: &Storage) {
