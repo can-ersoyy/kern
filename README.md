@@ -132,6 +132,16 @@ install -m 755 kern-v*/kern ~/.local/bin/
 
 On macOS, if Gatekeeper blocks the unsigned binary: `xattr -d com.apple.quarantine ~/.local/bin/kern`.
 
+### Install with Cargo
+
+Needs a Rust toolchain on the machine (`cargo` and `rustc`, e.g. via [rustup](https://rustup.rs)). Installs straight from GitHub, no clone needed:
+
+```bash
+cargo install --git https://github.com/can-ersoyy/kern
+```
+
+The binary lands in `~/.cargo/bin/kern`, so make sure `~/.cargo/bin` is on your `PATH`. To update later, rerun the same command with `--force`.
+
 ### Build from Source
 
 Needs a Rust toolchain (`cargo`, `rustc`).
