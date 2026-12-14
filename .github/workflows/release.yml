@@ -1,11 +1,17 @@
 name: Release
 
-# Push a tag such as v0.1.0 to build kern for every platform and publish a GitHub release
-# with the archives attached. Run it by hand (Actions tab) to build without releasing.
+# Run manually from the Actions tab with a version (e.g. 0.2.0 or v0.2.0) to bump
+# Cargo.toml/Cargo.lock, tag the commit, build all targets, and publish a GitHub release.
+# Pushing a v* tag directly also builds and publishes a release.
 on:
   push:
     tags: ["v*"]
   workflow_dispatch:
+    inputs:
+      version:
+        description: "Version to release (e.g. 0.2.0 or v0.2.0)"
+        required: true
+        type: string
 
 permissions:
   contents: write
@@ -14,7 +20,91 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  prepare:
+    runs-on: ubuntu-24.04
+    outputs:
+      tag: ${{ steps.version.outputs.tag }}
+      prev_tag: ${{ steps.version.outputs.prev_tag }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Prepare version and tag
+        id: version
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            raw="${{ inputs.version }}"
+            raw="${raw#v}"
+            if ! [[ "$raw" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+              echo "Invalid version '$raw'. Expected semver like 0.2.0 or v0.2.0." >&2
+              exit 1
+            fi
+
+            tag="v$raw"
+            if git rev-parse "$tag" >/dev/null 2>&1; then
+              echo "Tag $tag already exists." >&2
+              exit 1
+            fi
+
+            prev_tag="$(git describe --tags --abbrev=0 --match 'v*' 2>/dev/null || true)"
+
+            PKG_VERSION="$raw" python3 - <<'PY'
+          import os, re
+
+          version = os.environ["PKG_VERSION"]
+
+          with open("Cargo.toml", "r", encoding="utf-8") as f:
+              toml_text = f.read()
+          new_toml, count = re.subn(
+              r'(?ms)(^\[package\].*?^version\s*=\s*")[^"]+(")',
+              rf'\g<1>{version}\g<2>',
+              toml_text,
+              count=1,
+          )
+          if count != 1:
+              raise SystemExit("Failed to update [package] version in Cargo.toml")
+          with open("Cargo.toml", "w", encoding="utf-8") as f:
+              f.write(new_toml)
+
+          with open("Cargo.lock", "r", encoding="utf-8") as f:
+              lock_text = f.read()
+          new_lock, count = re.subn(
+              r'(?ms)(^\[\[package\]\]\s*\nname = "kern"\s*\nversion = ")[^"]+(")',
+              rf'\g<1>{version}\g<2>',
+              lock_text,
+              count=1,
+          )
+          if count != 1:
+              raise SystemExit("Failed to update kern version in Cargo.lock")
+          with open("Cargo.lock", "w", encoding="utf-8") as f:
+              f.write(new_lock)
+          PY
+
+            git config user.name "github-actions[bot]"
+            git config user.email "github-actions[bot]@users.noreply.github.com"
+
+            if ! git diff --quiet Cargo.toml Cargo.lock; then
+              git add Cargo.toml Cargo.lock
+              git commit -m "Release $tag"
+              git push origin "HEAD:${GITHUB_REF_NAME}"
+            fi
+
+            git tag -a "$tag" -m "Release $tag"
+            git push origin "$tag"
+          else
+            tag="${GITHUB_REF_NAME}"
+            prev_tag="$(git describe --tags --abbrev=0 --match 'v*' "${tag}^" 2>/dev/null || true)"
+          fi
+
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "prev_tag=$prev_tag" >> "$GITHUB_OUTPUT"
+
   build:
+    needs: prepare
     name: ${{ matrix.target }}
     runs-on: ${{ matrix.os }}
     strategy:
@@ -29,6 +119,8 @@ jobs:
           - { target: x86_64-pc-windows-msvc, os: windows-latest }
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.prepare.outputs.tag }}
 
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -45,7 +137,7 @@ jobs:
         if: runner.os != 'Windows'
         shell: bash
         run: |
-          name="kern-${GITHUB_REF_NAME}-${{ matrix.target }}"
+          name="kern-${{ needs.prepare.outputs.tag }}-${{ matrix.target }}"
           mkdir "$name"
           cp "target/${{ matrix.target }}/release/kern" README.md "$name/"
           tar -czf "$name.tar.gz" "$name"
@@ -55,7 +147,7 @@ jobs:
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
-          $name = "kern-$env:GITHUB_REF_NAME-${{ matrix.target }}"
+          $name = "kern-${{ needs.prepare.outputs.tag }}-${{ matrix.target }}"
           New-Item -ItemType Directory $name | Out-Null
           Copy-Item "target/${{ matrix.target }}/release/kern.exe", README.md $name
           Compress-Archive -Path $name -DestinationPath "$name.zip"
@@ -70,16 +162,44 @@ jobs:
             kern-*.zip*
 
   release:
-    needs: build
-    if: startsWith(github.ref, 'refs/tags/')
+    needs: [prepare, build]
     runs-on: ubuntu-24.04
     steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          ref: ${{ needs.prepare.outputs.tag }}
+
       - uses: actions/download-artifact@v4
         with:
           path: dist
           merge-multiple: true
 
+      - name: Generate changelog
+        shell: bash
+        run: |
+          set -euo pipefail
+          tag="${{ needs.prepare.outputs.tag }}"
+          prev_tag="${{ needs.prepare.outputs.prev_tag }}"
+
+          {
+            echo "## What's Changed"
+            echo ""
+            if [ -n "$prev_tag" ]; then
+              git log --no-merges --pretty=format:"- %s (%h)" "${prev_tag}..${tag}"
+              echo ""
+              echo ""
+              echo "**Full Changelog**: https://github.com/${{ github.repository }}/compare/${prev_tag}...${tag}"
+            else
+              git log --no-merges --pretty=format:"- %s (%h)" "${tag}"
+              echo ""
+            fi
+          } > release_notes.md
+
       - uses: softprops/action-gh-release@v2
         with:
+          tag_name: ${{ needs.prepare.outputs.tag }}
+          name: ${{ needs.prepare.outputs.tag }}
+          body_path: release_notes.md
           files: dist/*
           generate_release_notes: true
